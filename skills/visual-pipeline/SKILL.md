@@ -92,9 +92,6 @@ prompt with every field filled:
 - Model names retire fast. A script hardcoding last year's image model
   breaks on its deprecation date; check the provider's deprecation page
   before wiring a model in.
-- External model keys go through a secret store or environment variable —
-  never pasted into chat, never committed, never written to notes. A key
-  that appeared in chat is leaked; rotate it.
 
 ## Verification
 
