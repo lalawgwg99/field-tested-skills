@@ -26,12 +26,47 @@ python3 scripts/skill_check.py <GitHub URL or local path>
   the stated limits (or ask, if the risk needs a decision).
 - 🔴 Red: stop, do not install, ask the human. Dead link or download
   failure is red — never auto-substitute a lookalike.
-- The gate downloads to a quarantine temp dir (never installs or
-  executes the candidate), scans, prints findings plus a sha256
-  content hash, and appends source/hash/light/date to a registry
+- The gate downloads to a quarantine temp dir (never installs the
+  candidate), scans, prints findings plus a sha256 content hash, and
+  appends source/hash/light/date/capabilities to a registry
   (`SKILL_AUDIT_REGISTRY` env var, else a local JSONL file).
 - On update, re-run the gate: if the hash differs from the registry,
   warn and show the diff before updating. No silent auto-update.
+
+### Deep scan (v2, default when scripts ship)
+
+Text scanning cannot see obfuscated code or run-time behavior, so a
+candidate shipping `.py`/`.sh` scripts is also trial-run in a sandbox
+(`--fast` skips this; scriptless skills keep the fast scan):
+
+- Isolation: bubblewrap (`bwrap --unshare-all`) — no network namespace
+  route out, no home directory, `/usr` read-only, cwd is a throwaway
+  copy of the skill. Environment is cleared except fake bait keys
+  (obvious canary values, never real credentials). 10s timeout per
+  script, max 5 scripts. `strace` outside the sandbox records network
+  attempts, subprocesses, and file access.
+- Verdicts: bait key appearing in a subprocess argument, output, or
+  outbound attempt = red. Outbound data send = red. Mere connection
+  attempts (blocked by the sandbox) = yellow, name the destination
+  question. Writes are diffed against the throwaway copy.
+- Fallbacks are honest: without bwrap it tries `unshare -rn` (network
+  off, but filesystem NOT isolated — the report says so); with neither,
+  it does not trial-run at all (never runs a candidate unsandboxed)
+  and raises yellow.
+- Capability diff: five capability classes (read files / write files /
+  network / execute programs / solicit credentials) are detected and
+  stored in the registry. On update, a newly added capability —
+  especially network or credentials — upgrades the light (red for
+  those two) and is reported in plain words ("the new version gained
+  network access"), not just "hash changed".
+
+Sandbox limits, stated plainly: a script that behaves only on a
+trigger date, needs arguments the trial does not pass, or exfiltrates
+through a channel strace does not decode can still pass. The trial
+narrows the manual read; it does not replace it. Capability detection
+is pattern-based prose+code, so safety skills that *describe* attacks
+list capabilities they do not exercise — the diff against the same
+source's previous version is the signal, not the absolute list.
 
 The manual Procedure below is what the gate automates the first pass
 of; yellow/red findings still get the human read it describes.
@@ -133,7 +168,9 @@ of; yellow/red findings still get the human read it describes.
   diff in step 6 or they do not go through.
 - **Scanner green, skill unsafe.** A text scan cannot see obfuscated
   code, run-time downloads, or a script that behaves only on a trigger
-  date. The scan narrows the manual read; it does not replace it.
+  date. The v2 sandbox trial catches bait-touching and outbound
+  attempts, but a patient or argument-gated script can still pass.
+  Scan plus trial narrows the manual read; neither replaces it.
 
 ## Verification
 

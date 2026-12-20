@@ -32,7 +32,7 @@ https://raw.githubusercontent.com/lalawgwg99/field-tested-skills/main/skills/git
 | [`solo-qa-gate`](skills/solo-qa-gate/SKILL.md) | **QA.** Pre-ship gate: build-hash verification, HTTP 200 ≠ deployed, silent no-op edits, full-set comparison, 390px + iOS Safari checks |
 | [`paper-ui-minimal`](skills/paper-ui-minimal/SKILL.md) | **UI.** Remove the AI-template look: max 3 colors, borders only on inputs/modals/tables, one 16px margin at 390px, ≥44px touch targets, one focal number ≥40px |
 | [`visual-pipeline`](skills/visual-pipeline/SKILL.md) | **Visual.** Image/video pipeline: models never draw text, prices, or SKUs — two-stage posters with real typesetting, 3-retry self-check gate, FFmpeg assembly with measured QA |
-| [`skill-safety-audit`](skills/skill-safety-audit/SKILL.md) | **Safety.** Audit a skill before installing it: source tiers, dead-link stop, no silent substitution, version+hash pinning, pre-install diff, automatic traffic-light gate (`skill_check.py`: paste a link, green installs, yellow states risks, red stops) plus read-only scanner (stdlib only) |
+| [`skill-safety-audit`](skills/skill-safety-audit/SKILL.md) | **Safety.** Audit a skill before installing it: source tiers, dead-link stop, no silent substitution, version+hash pinning, pre-install diff, automatic traffic-light gate (`skill_check.py`: paste a link, green installs, yellow states risks, red stops; shipped scripts are trial-run in a network-off sandbox with fake bait keys, and capability gains on update upgrade the light) plus read-only scanner (stdlib only) |
 
 Trigger examples — just say things like:
 
