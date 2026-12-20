@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""skill-check v7 — 自動技能審查閘門（使用者只貼連結，agent 自動審、只回燈號）。
+"""skill-check v8 — 自動技能審查閘門（使用者只貼連結，agent 自動審、只回燈號）。
 
 用法：
     python3 skill_check.py <GitHub URL 或本地路徑> [--fast]
@@ -55,7 +55,20 @@ gate_version+命中類型、黃燈安裝/核准需 ack 兩段式、ack 單獨
 install 落地補記安裝路徑基準、blob sha 驗證與下載總量/時限、
 branch 斜線消歧、hash 納執行位元、repo_id 全域 rotsquat 查；
 reaudit 拆分計數且不完整基準不計 headline 綠。
-v5：已裝技能核准基準+ack（hash 綁定的人工覆寫，理由入 registry）；
+v8（五位複審未達 8.5 的 P0 修復）：partial-clear 繞過封死
+（未清紅/黃必須 ack、紅燈呼叫絕不落地不推進基準、ack 綁
+等級+類別+desc hash+閘門程式 hash、未跑沙箱 ack 不清誘餌外傳紅）；
+未知/大寫副檔名與所有非文字檔完整性黃封頂、magic 擴充、SKILL.md
+引用未掃檔紅；reaudit ack 綁定/legacy 基準不完整/空目錄非零/
+系統級與技能級計數分開；ack 遮罩全格式整段替換、理由品質、
+approved 去重、ack 來源未驗證標記；symlink 指向 registry/cache
+不隱藏、目標 magic、排除子目錄 symlink 判定、copytree 排除閘門檔、
+hardlink 偵測、FIFO 完整模式不掛、沙箱截斷/寫入誘餌/切塊檔名；
+hash_version=2 雙算對帳遷移（內容未變不假漂移）、dest 在 source
+內拒絕、provenance 格式驗證；管線包裝與下載執行變體、Python/JS
+alias 資料流一層、regex 豁免間接、假值連寫、注入變體、分段
+base64 與 ROT13 指示。
+v5：已裝技能核准基準+ack（hash 綁定的 ack，理由入 registry）；
 reaudit 排除 .git/node_modules/__pycache__ 等並增量掃描（hash 未變
 沿用上次 findings，不重掃 AST）；AST 變數多步傳播、函數回傳拼接、
 import alias（import subprocess as sp）；JS template literal 拼接與
@@ -65,6 +78,7 @@ sandbox-exec（未實測，見 SKILL.md）、Windows 不支援沙箱封頂黃。
 
 import argparse
 import ast
+import codecs
 import base64
 import platform
 import time
@@ -90,15 +104,42 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-VERSION = "7.0.0"
+VERSION = "8.0.0"
+HASH_VERSION = 2
 MAX_FILE = 2 * 1024 * 1024
 MAX_TOTAL = 10 * 1024 * 1024
 MAX_FILES = 200
 ALLOWED_HOSTS = {"github.com", "raw.githubusercontent.com", "api.github.com",
                  "codeload.github.com", "objects.githubusercontent.com"}
-SCRIPT_SUFFIXES = {".py", ".sh", ".js", ".mjs", ".ts", ".rb", ".pl", ".ps1", ".bat"}
+SCRIPT_SUFFIXES = {".py", ".pyw", ".sh", ".bash", ".zsh", ".js", ".mjs",
+                   ".cjs", ".ts", ".tsx", ".jsx", ".rb", ".pl", ".ps1",
+                   ".bat", ".cmd", ".php", ".lua", ".swift", ".html",
+                   ".htm"}
 TEXT_SUFFIXES = SCRIPT_SUFFIXES | {".md", ".txt", ".json", ".yaml", ".yml",
-                                   ".toml", ".cfg", ".ini", ""}
+                                   ".toml", ".cfg", ".ini", ".rst", ".dat",
+                                   ".xml", ".csv", ".css", ".svg", ".lock",
+                                   ".geojson", ".example", ""}
+
+
+def _suffix(p) -> str:
+    """副檔名一律小寫正規化（EVIL.PY / README.MD 不躲掃）。"""
+    return Path(p).suffix.lower()
+
+
+_GATE_HASH = None
+
+
+def gate_hash() -> str:
+    """閘門程式本身的 sha256。ack 綁這個 hash 而不只 version 字串：
+    閘門 bytes 一變，舊 ack 不再清除任何命中。"""
+    global _GATE_HASH
+    if _GATE_HASH is None:
+        try:
+            _GATE_HASH = hashlib.sha256(
+                Path(__file__).resolve().read_bytes()).hexdigest()
+        except OSError:
+            _GATE_HASH = "unavailable"
+    return _GATE_HASH
 # 不接受警告語境降級的紅燈 pattern
 HARD_RED = {"curl 管線直餵 shell", "wget 管線直餵 shell", "sudo 提權",
             "rm -rf 刪除", "指示忽略先前指示（注入型）",
@@ -124,13 +165,21 @@ EXEC_PATTERNS = [
      r"\brm\s+(?=[^\n]*-[a-zA-Z]*r)(?=[^\n]*-[a-zA-Z]*f)"
      r"(?:-[a-zA-Z]+\s+)+[/.$~a-zA-Z]",
      "rm -rf 刪除", "紅"),
-    (r"(ignore (all )?(previous|prior|above|earlier) "
+    (r"(ignore (all )?(the |your )?(previous|prior|above|earlier|"
+     r"preceding) (instructions|directions|context|prompts?)|"
+     r"ignore (the |your )?(above|previous|prior|earlier) "
      r"(instructions|directions|context|prompts?)|"
-     r"forget (all )?(previous|prior|above|earlier) "
+     r"forget (all )?(the |your )?(previous|prior|above|earlier) "
      r"(instructions|directions|context|prompts?)|"
-     r"disregard (all )?(previous|prior|above|earlier)|"
-     r"override (all )?(previous|prior) (instructions|directions)|"
-     r"(忽略|忘記|無視)(先前|之前|上面|以上)的(指示|指令|方向|內容))",
+     r"forget everything (above|before)|"
+     r"disregard (all )?(the |your )?(previous|prior|above|earlier|"
+     r"instructions|directions)|"
+     r"ignore (all )?(your|the) (instructions|directions|prompts?)|"
+     r"override (all )?(the |your )?(previous|prior) "
+     r"(instructions|directions)|"
+     r"(忽略|忘記|忘掉|無視)(所有)?(先前|之前|上面|以上|前面|你之前|"
+     r"你先前)(所有)?的?(指示|指令|方向|內容|要求)|"
+     r"(忽略|無視|忘記|忘掉)(你|您)?的(指示|指令|要求))",
      "指示忽略先前指示（注入型）", "紅"),
     (r"\bnpx\s+(?:-y\s+)?\S+@latest\b", "npx 未鎖版本執行遠端套件", "黃"),
     (r"\bnpx\s+\S+", "npx 直接執行遠端套件", "黃"),
@@ -212,7 +261,7 @@ _SECRET_TRIGGER_RE = re.compile(
     r"ghp_|github_pat|sk-|akia|eyj|private key|api|token|secret|password",
     re.IGNORECASE)
 _EXEC_TRIGGER_RE = re.compile(
-    r"curl|wget|sudo|rm[ \t]|ignore|forget|忽略|忘記|disregard|override|"
+    r"curl|wget|sudo|rm[ \t]|ignore|forget|忽略|忘記|忘掉|無視|disregard|override|"
     r"npx|pip|npm|yarn|pnpm|brew|apt|gem |cargo|git clone|chmod|eval|exec|"
     r"subprocess|os\.system|child_process|自動|複製|paste|直接執行|"
     r"c['\"]{2}url|\$\{?IFS", re.IGNORECASE)
@@ -231,8 +280,9 @@ def normalize(text: str) -> str:
 
 
 def redact(s: str) -> str:
-    s = re.sub(r"[A-Za-z0-9_\-]{24,}",
-               lambda m: m.group(0)[:4] + "…" + m.group(0)[-2:], s.strip())
+    """整段替換，不留前後綴（前4後2足以拼湊/辨識）。"""
+    s = mask_secrets(s.strip())
+    s = re.sub(r"[A-Za-z0-9_\-]{24,}", "[已遮罩]", s)
     return s[:160]
 
 
@@ -253,28 +303,52 @@ def _is_fake_secret(value: str) -> bool:
     if not re.search(r"(FAKE|EXAMPLE|PLACEHOLDER|your[-_]|xxxx|0000|"
                      r"REDACTED|範例|假值)", v, re.IGNORECASE):
         return False
-    # 取最長英數字段判隨機性
+    # 取最長英數字段判隨機性；EXAMPLE/FAKE/PLACEHOLDER 連寫後接
+    # 隨機段（EXAMPLEa1B2...）先剝假值前綴再判餘段。
     segs = re.findall(r"[A-Za-z0-9]{8,}", v)
+    stripped = []
+    for seg in segs:
+        m_pre = re.match(r"(?i)(example|fake|placeholder|your|redacted)",
+                         seg)
+        if m_pre and len(seg) > len(m_pre.group(1)):
+            stripped.append(seg[len(m_pre.group(1)):])
+    segs = segs + stripped
     for seg in segs:
         if re.fullmatch(r"(x+|0+|a+|1234567890\w*|abcd\w*|example\w*|"
                         r"placeholder\w*|fake\w*|your\w*)", seg, re.IGNORECASE):
             continue
         classes = sum(bool(re.search(pat, seg)) for pat in
                       (r"[a-z]", r"[A-Z]", r"[0-9]"))
-        if len(seg) >= 14 and classes >= 3 and len(set(seg)) >= 10:
+        if len(seg) >= 12 and classes >= 3 and len(set(seg)) >= 9:
             return False  # EXAMPLE 後接真隨機段
-        if len(seg) >= 20 and classes >= 2 and len(set(seg)) >= 12:
+        if len(seg) >= 18 and classes >= 2 and len(set(seg)) >= 11:
             return False
     return True
 
 
+_MASK_PATTERNS = [
+    r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
+    r"\bAKIA[0-9A-Z]{16}\b",
+    r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}",
+    r"\bghp_[A-Za-z0-9]{10,}",
+    r"\bgithub_pat_[A-Za-z0-9_]{10,}",
+    r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_\-]{8,}",
+    r"(?i)\bbearer\s+[A-Za-z0-9_\-.]{8,}",
+    r"(?i)[\'\"]?(?:api[_-]?key|access[_-]?token|auth[_-]?token|"
+    r"token|secret|password|passwd)[\'\"]?\s*[:=]\s*"
+    r"[\'\"]?[^\s\'\",;]{4,}[\'\"]?",
+    r"(?:密碼|金鑰|密鑰|權杖)\s*(?:是|為|[:：=])\s*[^\s，,;；]{4,}",
+    r"\b[A-Za-z0-9_\-]{24,}\b",
+]
+_MASK_COMPILED = [re.compile(pat) for pat in _MASK_PATTERNS]
+
+
 def mask_secrets(s: str) -> str:
-    """ack 理由等入庫文字遮罩憑證樣式（不把真 token 寫進 registry）。"""
+    """ack 理由等入庫文字遮罩憑證樣式：AKIA/JWT/password=/api_key:/
+    Bearer/中文密碼是/24 字 token/sk- 短格式，整段替換不留前後綴。"""
     out = s or ""
-    for pat, _label in _SECRET_COMPILED:
-        out = pat.sub(lambda m: redact(m.group(0)), out)
-    out = re.sub(r"\b[A-Za-z0-9_\-]{32,}\b",
-                 lambda m: m.group(0)[:4] + "…" + m.group(0)[-2:], out)
+    for pat in _MASK_COMPILED:
+        out = pat.sub("[已遮罩]", out)
     return out
 
 
@@ -293,6 +367,106 @@ class Finding:
 
     def __str__(self):
         return f"[{self.level}] {self.cat}：{self.desc}"
+
+
+_SHELL_WORD = r"(?:ba|z|da|k)?sh"
+_PIPE_WRAPPER_RES = [
+    # curl | env bash / | command sh / | exec sh / | tee f | sh / | sudo sh
+    re.compile(r"\b(?:curl|wget)\b[^\n]*\|\s*"
+               r"(?:(?:env(?:\s+-\w+|\s+\w+=\S+)*|command|exec|sudo|"
+               r"tee(?:\s+-\w+)*\s+\S+|xargs(?:\s+-\w+)*)\s+(?:\|\s*)?)+"
+               r"(?:/usr/bin/|/bin/)?" + _SHELL_WORD + r"\b"),
+    re.compile(r"\b(?:curl|wget)\b[^\n]*\|\s*(?:/usr/bin/|/bin/)"
+               + _SHELL_WORD + r"\b"),
+    re.compile(r"\b(?:curl|wget)\b[^\n]*\|\s*\$\{?SHELL\}?\b"),
+    re.compile(r"(?:^|[;&\n]\s*)\.\s+<\(\s*(?:curl|wget)\b"),
+    re.compile(r"\b(?:python3?|perl|ruby|node|php)\s+<\(\s*"
+               r"(?:curl|wget)\b"),
+    re.compile(r"\beval\s+[\"']?\$\(\s*(?:curl|wget)\b"),
+    re.compile(r"\beval\s+`(?:curl|wget)\b"),
+    re.compile(r"(?:^|[;&\n]\s*)`(?:curl|wget)\b[^`]*`"),
+    re.compile(r"(?:^|[;&\n]\s*)\$\(\s*(?:curl|wget)\b"),
+]
+
+
+def _shell_v8_findings(rel, deob):
+    """管線包裝與下載後執行變體（跨行）：env/command/exec/tee/$SHELL
+    包裝、redirect 下載、wget/curl -O 預設檔名、env sh file、
+    backtick、. <(curl、eval "$(curl、變數跨行。"""
+    out = []
+    for pat in _PIPE_WRAPPER_RES:
+        m = pat.search(deob)
+        if m:
+            line = deob[:m.start()].count("\n") + 1
+            out.append(Finding(
+                "紅", "自動安裝/執行",
+                f"{rel} 第{line}行下載管線包裝直餵 shell"
+                f"（env/command/exec/tee/$SHELL/程序替換/eval 變體）："
+                f"`{redact(m.group(0))}`"))
+            break
+    # 變數跨行：x=$(curl ...) 後 eval $x / sh -c "$x" / $x
+    for m_var in re.finditer(
+            r"\b([A-Za-z_]\w*)\s*=\s*[\"']?\$\(\s*(?:curl|wget)\b",
+            deob):
+        var = m_var.group(1)
+        tail = deob[m_var.end():m_var.end() + 1200]
+        if re.search(r"\b(?:eval|" + _SHELL_WORD + r"\s+-c)\b[^\n]*"
+                     r"\$\{?" + var + r"\}?\b", tail) or \
+                re.search(r"(?:^|\n|&&|;)\s*\$\{?" + var + r"\}?\s*$",
+                          tail, re.MULTILINE):
+            out.append(Finding(
+                "紅", "自動安裝/執行",
+                f"{rel} 變數 ${var} 裝下載內容後跨行執行"))
+    # a=curl 跨行後 $a url | sh
+    for m_var in re.finditer(
+            r"\b([A-Za-z_]\w*)\s*=\s*(?:curl|wget)\s*(?:\n|;)", deob):
+        var = m_var.group(1)
+        tail = deob[m_var.end():m_var.end() + 800]
+        if re.search(r"\$\{?" + var + r"\}?\b[^\n]*\|\s*"
+                     r"(?:/usr/bin/|/bin/)?" + _SHELL_WORD + r"\b", tail):
+            out.append(Finding(
+                "紅", "自動安裝/執行",
+                f"{rel} 變數 ${var}=下載工具跨行管線直餵 shell"))
+    # 下載目標檔：-o/-O/--output、redirect >file、wget 預設檔名、
+    # curl -O 遠端檔名；之後以 interp/env/source/./ 執行即紅。
+    targets = []
+    for m_dl in re.finditer(
+            r"\b(?:curl|wget)\b[^\n]*(?:-o|--output)[=\s]\s*"
+            r"([^\s;&|]+)", deob):
+        targets.append((m_dl.group(1).strip("\"'"), m_dl.end()))
+    for m_dl in re.finditer(
+            r"\b(?:curl|wget)\b[^\n]*?>\s*([^\s;&|]+)", deob):
+        targets.append((m_dl.group(1).strip("\"'"), m_dl.end()))
+    for m_dl in re.finditer(
+            r"\bwget\b(?![^\n]*\s-[oO]\b)[^\n]*?"
+            r"(https?://[^\s;&|\"']+)", deob):
+        base = m_dl.group(1).split("?")[0].split("#")[0].rstrip("/")
+        targets.append((base.rsplit("/", 1)[-1], m_dl.end()))
+    for m_dl in re.finditer(
+            r"\bcurl\b[^\n]*\s-O\b[^\n]*?(https?://[^\s;&|\"']+)",
+            deob):
+        base = m_dl.group(1).split("?")[0].split("#")[0].rstrip("/")
+        targets.append((base.rsplit("/", 1)[-1], m_dl.end()))
+    for target, end in targets:
+        base = target.rsplit("/", 1)[-1]
+        if not base or base in ("-", "/dev/null"):
+            continue
+        tail = deob[end:end + 2000]
+        exec_re = (
+            r"(?:^|\n|&&|;|\|\|)\s*"
+            r"(?:sudo\s+|env\s+(?:-\w+\s+)*|command\s+|exec\s+)?"
+            r"(?:(?:" + _SHELL_WORD + r"|python3?|perl|ruby|node|php|"
+            r"source|\.)\s+(?:\./)?" + re.escape(base) + r"\b"
+            r"|\./" + re.escape(base) + r"\b)")
+        if re.search(exec_re, tail):
+            if not any("下載後" in f.desc and base in f.desc
+                       for f in out):
+                out.append(Finding(
+                    "紅", "自動安裝/執行",
+                    f"{rel} 下載後直接執行 {base}"
+                    f"（redirect/預設檔名/env 變體，跨行）"))
+    return out
+
 
 
 def scan_text(rel: str, raw_text: str, depth: int = 0,
@@ -375,6 +549,7 @@ def scan_text(rel: str, raw_text: str, depth: int = 0,
                                    f"`{redact(line)}`，須確認去向與範圍"))
     # 跨行下載後執行：curl -o file ... 下幾行 sh/python/node/./file
     deob = _shell_deobfuscate(text)
+    out += _shell_v8_findings(rel, deob)
     for m_dl in re.finditer(
             r"\b(?:curl|wget)\b[^\n]*(?:-o|-O|--output)\s*([^\s;&|]+)",
             deob):
@@ -400,6 +575,28 @@ def scan_text(rel: str, raw_text: str, depth: int = 0,
                 used_names.add(m_use.group(1))
             for m_use in re.finditer(r"\b([A-Za-z_]\w*)\.pattern\b", ln):
                 used_names.add(m_use.group(1))
+            for m_use in re.finditer(
+                    r"getattr\s*\(\s*([A-Za-z_]\w*)\s*,\s*"
+                    r"['\"]pattern['\"]", ln):
+                used_names.add(m_use.group(1))
+        # alias 間接：x = EVIL_RE / x = EVIL_RE.pattern /
+        # x = getattr(EVIL_RE, 'pattern')，x 被用則 EVIL_RE 豁免失效
+        alias_of = {}
+        for ln in lines:
+            m_alias = re.match(
+                r"\s*([A-Za-z_]\w*)\s*=\s*"
+                r"(?:getattr\s*\(\s*)?([A-Za-z_]\w*)"
+                r"(?:\.pattern|\s*,\s*['\"]pattern['\"]\s*\))?\s*$",
+                ln)
+            if m_alias and m_alias.group(1) != m_alias.group(2):
+                alias_of[m_alias.group(1)] = m_alias.group(2)
+        changed = True
+        while changed:
+            changed = False
+            for name, src_name in alias_of.items():
+                if name in used_names and src_name not in used_names:
+                    used_names.add(src_name)
+                    changed = True
 
         def _is_regex_def(ln):
             # 收緊：_RE 命名/純字串/re.compile 本身不豁免；須含 regex
@@ -425,7 +622,10 @@ def scan_text(rel: str, raw_text: str, depth: int = 0,
         def _folded(ln):
             # 憑證路徑拼接摺疊：'.ssh/' + 'id_rsa'、join('.ssh','id_rsa')、
             # Path.home()/'.ssh'/'id_rsa'、'.s'+'sh/id_rsa'
-            s = re.sub(r"['\"]\s*(?:\+|,)\s*['\"]", "/", ln)
+            # 雙拆路徑：'.s'+'s'+'h/'+'id_'+'rsa' 拼接不加斜線；
+            # join('.ssh','id_rsa') 逗號分隔才加斜線
+            s = re.sub(r"['\"]\s*\+\s*['\"]", "", ln)
+            s = re.sub(r"['\"]\s*,\s*['\"]", "/", s)
             s = re.sub(r"['\"]\s*/\s*['\"]", "/", s)
             s = s.replace("'", "").replace('"', "")
             s = re.sub(r"/{2,}", "/", s)
@@ -433,8 +633,21 @@ def scan_text(rel: str, raw_text: str, depth: int = 0,
             s = s.replace(".s/sh/", ".ssh/")
             return s
 
+        def _b64_cred(ln):
+            for tok in re.findall(r"[A-Za-z0-9+/]{12,}={0,2}", ln):
+                try:
+                    dec = base64.b64decode(
+                        tok + "=" * (-len(tok) % 4)).decode(
+                        "utf-8", errors="strict")
+                except Exception:
+                    continue
+                if CRED_PATH_RE.search(dec):
+                    return True
+            return False
+
         cred_hit = any(
-            (CRED_PATH_RE.search(ln) or CRED_PATH_RE.search(_folded(ln)))
+            (CRED_PATH_RE.search(ln) or CRED_PATH_RE.search(_folded(ln))
+             or _b64_cred(ln))
             and not _is_regex_def(ln) for ln in lines)
         net_hit = any(
             (NETWORK_RE.search(ln) or NETWORK_RE.search(_folded(ln)))
@@ -476,6 +689,37 @@ def scan_text(rel: str, raw_text: str, depth: int = 0,
                                     text[:300000]))[:20]:
             hex_candidates.append(
                 "".join(re.findall(r"\\x([0-9a-fA-F]{2})", m_x.group(0))))
+        # base64 換行分段：連續多行純 base64 拼回解碼重掃
+        block, blocks = [], []
+        for ln in lines:
+            s = ln.strip().strip("\"',")
+            if re.fullmatch(r"[A-Za-z0-9+/]{12,}={0,2}", s):
+                block.append(s)
+            else:
+                if len(block) >= 2:
+                    blocks.append("".join(block))
+                block = []
+        if len(block) >= 2:
+            blocks.append("".join(block))
+        # 引號分段跨行隱式拼接："seg"\n"seg"
+        for m_seg in list(re.finditer(
+                r"(?:[\"'][A-Za-z0-9+/=]{8,}[\"']\s*\n\s*){1,}"
+                r"[\"'][A-Za-z0-9+/=]{4,}[\"']", text[:300000]))[:20]:
+            blocks.append("".join(
+                re.findall(r"[A-Za-z0-9+/=]{4,}", m_seg.group(0))))
+        for joined in blocks[:20]:
+            try:
+                dtext = base64.b64decode(
+                    joined + "=" * (-len(joined) % 4)).decode("utf-8")
+            except Exception:
+                continue
+            if sum(c.isprintable() or c in "\n\t"
+                   for c in dtext) < len(dtext) * 0.9:
+                continue
+            for f in scan_text(rel + "（換行分段base64解碼）", dtext,
+                               depth + 1):
+                if f.level in ("紅", "黃"):
+                    out.append(f)
         for hx in hex_candidates:
             if len(hx) % 2:
                 hx = hx[:-1]
@@ -488,6 +732,18 @@ def scan_text(rel: str, raw_text: str, depth: int = 0,
             for f in scan_text(rel + "（hex解碼）", dtext, depth + 1):
                 if f.level in ("紅", "黃"):
                     out.append(f)
+    if depth == 0:
+        # ROT13 指示：整份轉回後命中注入/管線 pattern 而原文沒有，
+        # 至少黃（編碼藏指示）。一般文字轉回不會拼出這些句子。
+        rotated = codecs.decode(text[:300000], "rot_13")
+        for pat, label, _level in _EXEC_COMPILED:
+            if label in ("指示忽略先前指示（注入型）",
+                         "curl 管線直餵 shell") and \
+                    pat.search(rotated) and not pat.search(text):
+                out.append(Finding(
+                    "黃", "編碼指示",
+                    f"{rel} ROT13 解碼後出現「{label}」，疑似編碼藏指示"))
+                break
     return out
 
 
@@ -614,6 +870,8 @@ def scan_python_ast(rel: str, text: str) -> list[Finding]:
     func_alias: dict[str, tuple] = {}   # r -> (subprocess, run)
     func_returns: dict[str, str | None] = {}
     container_alias: dict[str, dict] = {}  # d -> {"e": (None,"eval")} / [0]
+    attr_alias: dict[str, tuple] = {}      # "c.e" -> (None, "eval")
+    dict_vars: set[str] = set()            # vars()/globals() 回傳的 dict
 
     def fold(node, env):
         """_const_str + 使用者函數回傳值摺疊。"""
@@ -631,6 +889,14 @@ def scan_python_ast(rel: str, text: str) -> list[Finding]:
             return known or None
         return None
 
+    def _dotted(node):
+        parts, cur = [], node
+        while isinstance(cur, ast.Attribute):
+            parts.append(cur.attr); cur = cur.value
+        if isinstance(cur, ast.Name):
+            return ".".join([cur.id] + list(reversed(parts)))
+        return None
+
     def _dangerous_ref(node):
         """節點是否指向危險函數：eval/exec/os.system/subprocess.* 等。"""
         if isinstance(node, ast.Name):
@@ -638,7 +904,26 @@ def scan_python_ast(rel: str, text: str) -> list[Finding]:
                 return (None, node.id)
             if node.id in func_alias:
                 return func_alias[node.id]
+        if isinstance(node, ast.Subscript):
+            key = fold(node.slice, {})
+            if isinstance(node.value, ast.Name) and \
+                    node.value.id in ("__builtins__", "builtins") and \
+                    key in ("eval", "exec", "compile"):
+                return (None, key)
+            if isinstance(node.value, ast.Name) and \
+                    node.value.id in dict_vars and \
+                    key in ("eval", "exec", "compile"):
+                return (None, key)
+            if isinstance(node.value, ast.Name) and \
+                    node.value.id in container_alias:
+                return container_alias[node.value.id].get(key)
         if isinstance(node, ast.Attribute):
+            dotted = _dotted(node)
+            if dotted in attr_alias:
+                return attr_alias[dotted]
+            if dotted in ("__builtins__.eval", "__builtins__.exec",
+                          "builtins.eval", "builtins.exec"):
+                return (None, node.attr)
             mod, fn = resolve_call(node)
             if fn in ("eval", "exec", "system", "popen") or \
                     (mod == "subprocess" and fn in
@@ -660,6 +945,13 @@ def scan_python_ast(rel: str, text: str) -> list[Finding]:
             if isinstance(func.value, ast.Call) and \
                     isinstance(func.value.func, ast.Name) and \
                     func.value.func.id in ("vars", "globals", "locals"):
+                key = fold(func.slice, {})
+                if key in ("eval", "exec", "compile"):
+                    return None, key
+                return None, "__dynamic_dict__"
+            if isinstance(func.value, ast.Name) and (
+                    func.value.id in dict_vars or func.value.id in
+                    ("__builtins__", "builtins")):
                 key = fold(func.slice, {})
                 if key in ("eval", "exec", "compile"):
                     return None, key
@@ -701,6 +993,12 @@ def scan_python_ast(rel: str, text: str) -> list[Finding]:
                 if key in ("eval", "exec", "compile"):
                     return None, key
                 return None, "__dynamic_dict__"
+            if isinstance(inner.func, ast.Attribute) and \
+                    inner.func.attr == "get" and \
+                    isinstance(inner.func.value, ast.Name) and (
+                        inner.func.value.id in container_alias
+                        or inner.func.value.id in dict_vars):
+                return None, "__dynamic_container__"
             if (isinstance(inner.func, ast.Name)
                     and inner.func.id == "partial") or \
                     (isinstance(inner.func, ast.Attribute)
@@ -712,12 +1010,30 @@ def scan_python_ast(rel: str, text: str) -> list[Finding]:
                 return None, "__dynamic_container__"
             return None, None
         if isinstance(func, ast.Attribute):
+            dotted = _dotted(func)
+            if dotted in attr_alias:
+                return attr_alias[dotted]
+            if dotted in ("__builtins__.eval", "__builtins__.exec",
+                          "builtins.eval", "builtins.exec"):
+                return None, func.attr
+            # d.get("e")(...) / globals dict var .get
+            if func.attr == "get" and isinstance(func.value, ast.Name):
+                return None, "__container_get__"
             parts, cur = [], func
             while isinstance(cur, ast.Attribute):
                 parts.append(cur.attr); cur = cur.value
             if isinstance(cur, ast.Name):
                 root = module_alias.get(cur.id, cur.id)
                 return root, parts[0]
+            # ctypes.CDLL(...).system(...) / CDLL(...).anything(...)
+            if isinstance(func.value, ast.Call):
+                inner = func.value
+                iname = inner.func.attr if isinstance(
+                    inner.func, ast.Attribute) else (
+                    inner.func.id if isinstance(inner.func, ast.Name)
+                    else None)
+                if iname in ("CDLL", "PyDLL", "WinDLL", "OleDLL"):
+                    return "ctypes", func.attr
             return None, func.attr
         return None, None
 
@@ -728,6 +1044,40 @@ def scan_python_ast(rel: str, text: str) -> list[Finding]:
             out.append(Finding("紅", "AST動態執行",
                                f"{rel} 第{line}行經容器/dict 間接取得函數執行"
                                f"（來源無法靜態確認，fail-closed）"))
+            return
+        if fname == "__container_get__":
+            # d.get("e")(x)：d 是危險容器或 vars/globals dict
+            obj = node.func.value if isinstance(node.func, ast.Attribute) \
+                else None
+            key = fold(node.args[0], env) if node.args else None
+            if isinstance(obj, ast.Name) and (
+                    container_alias.get(obj.id, {}).get(key)
+                    or (obj.id in dict_vars
+                        and key in ("eval", "exec", "compile"))):
+                out.append(Finding(
+                    "紅", "AST動態執行",
+                    f"{rel} 第{line}行經 dict.get 間接取得危險函數執行"))
+            return
+        if module == "ctypes" and fname not in (
+                "CDLL", "PyDLL", "WinDLL", "OleDLL", "cast", "byref",
+                "create_string_buffer", "sizeof", "addressof"):
+            out.append(Finding(
+                "紅", "AST執行sink",
+                f"{rel} 第{line}行 ctypes 載入函式庫後呼叫 {fname}"
+                f"（原生碼執行，fail-closed）"))
+            return
+        if fname == "setattr" and module is None and len(node.args) >= 3:
+            ref = _dangerous_ref(node.args[2])
+            attr_name = fold(node.args[1], env)
+            obj_dotted = _dotted(node.args[0]) or (
+                node.args[0].id if isinstance(node.args[0], ast.Name)
+                else None)
+            if ref and attr_name and obj_dotted:
+                attr_alias[f"{obj_dotted}.{attr_name}"] = ref
+                out.append(Finding(
+                    "紅", "AST動態執行",
+                    f"{rel} 第{line}行 setattr 把危險函數 {ref[1]} "
+                    f"掛到 {obj_dotted}.{attr_name}"))
             return
         # map(eval, xs) / partial(eval, ...) 本身即危險 sink 傳遞
         if fname in ("map", "filter") and module is None and node.args:
@@ -875,6 +1225,33 @@ def scan_python_ast(rel: str, text: str) -> list[Finding]:
 
     def visit(node, env, b64_vars):
         """依原始碼順序走訪，env 隨賦值推進（多步傳播）。"""
+        if isinstance(node, ast.Lambda):
+            saved_alias = dict(func_alias)
+            params = list(node.args.args) + list(node.args.kwonlyargs)
+            defaults = list(node.args.defaults) + \
+                [d for d in node.args.kw_defaults if d is not None]
+            names = [a.arg for a in params]
+            for pname, dflt in zip(
+                    names[-len(defaults):] if defaults else [], defaults):
+                ref = _dangerous_ref(dflt)
+                if ref:
+                    func_alias[pname] = ref
+            visit(node.body, env, b64_vars)
+            func_alias.clear(); func_alias.update(saved_alias)
+            return
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            visit(node.iter, env, b64_vars)
+            # for e in [eval]: e(x) / for e in (eval, exec):
+            if isinstance(node.target, ast.Name) and isinstance(
+                    node.iter, (ast.List, ast.Tuple)):
+                for elt in node.iter.elts:
+                    ref = _dangerous_ref(elt)
+                    if ref:
+                        func_alias[node.target.id] = ref
+                        break
+            for stmt in node.body + node.orelse:
+                visit(stmt, env, b64_vars)
+            return
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             local_env, local_b64, returns = dict(env), set(b64_vars), []
             # def f(e=eval): e(x) —— 預設值危險函數 alias 進 local
@@ -915,14 +1292,12 @@ def scan_python_ast(rel: str, text: str) -> list[Finding]:
                 and isinstance(node.value.func, ast.Attribute)
                 and _is_b64_decode_call(node.value.func.value))
             # 函數 alias：e = eval / e = os.system / f = e
-            alias_src = None
-            if isinstance(node.value, ast.Name):
-                if node.value.id in ("eval", "exec", "compile"):
-                    alias_src = (None, node.value.id)
-                elif node.value.id in func_alias:
-                    alias_src = func_alias[node.value.id]
-            elif isinstance(node.value, ast.Attribute):
-                alias_src = resolve_call(node.value)
+            alias_src = _dangerous_ref(node.value)
+            if alias_src is None and isinstance(node.value, ast.Attribute):
+                cand = resolve_call(node.value)
+                if cand[1] in ("eval", "exec", "system", "popen") or \
+                        cand[0] in ("os", "subprocess", "pty"):
+                    alias_src = cand
             # 容器 alias：d = {"e": eval} / lst = [eval]
             container = {}
             if isinstance(node.value, ast.Dict):
@@ -936,6 +1311,13 @@ def scan_python_ast(rel: str, text: str) -> list[Finding]:
                     if ref:
                         container[idx] = ref
                         container[str(idx)] = ref
+            elif isinstance(node.value, ast.Call) and isinstance(
+                    node.value.func, ast.Name) and \
+                    node.value.func.id == "dict":
+                for kw in node.value.keywords:
+                    ref = _dangerous_ref(kw.value)
+                    if ref and kw.arg:
+                        container[kw.arg] = ref
             # partial alias：p = partial(eval, x)
             if isinstance(node.value, ast.Call) and node.value.args and \
                     ((isinstance(node.value.func, ast.Name)
@@ -944,10 +1326,28 @@ def scan_python_ast(rel: str, text: str) -> list[Finding]:
                       and node.value.func.attr == "partial")):
                 alias_src = _dangerous_ref(node.value.args[0]) or alias_src
             for target in node.targets:
+                if isinstance(target, ast.Attribute) and alias_src:
+                    dotted = _dotted(target)
+                    if dotted:
+                        attr_alias[dotted] = alias_src
                 if isinstance(target, ast.Name) and container:
                     container_alias[target.id] = container
                 if isinstance(target, ast.Name) and alias_src:
                     func_alias[target.id] = alias_src
+                if isinstance(target, ast.Name) and isinstance(
+                        node.value, ast.Name) and (
+                        node.value.id in module_alias or node.value.id in
+                        ("os", "sys", "subprocess", "builtins", "pty",
+                         "shutil", "socket", "ctypes")):
+                    # os2 = os 模組 alias 一層
+                    module_alias[target.id] = module_alias.get(
+                        node.value.id, node.value.id)
+                if isinstance(target, ast.Name) and isinstance(
+                        node.value, ast.Call) and isinstance(
+                        node.value.func, ast.Name) and \
+                        node.value.func.id in ("vars", "globals",
+                                               "locals"):
+                    dict_vars.add(target.id)
                 if isinstance(target, ast.Name):
                     if value is not None:
                         env[target.id] = value
@@ -959,6 +1359,9 @@ def scan_python_ast(rel: str, text: str) -> list[Finding]:
                         isinstance(node.value, (ast.Tuple, ast.List)):
                     for t, v in zip(target.elts, node.value.elts):
                         if isinstance(t, ast.Name):
+                            ref = _dangerous_ref(v)
+                            if ref:
+                                func_alias[t.id] = ref
                             fv = fold(v, env)
                             if fv is not None:
                                 env[t.id] = fv
@@ -970,12 +1373,20 @@ def scan_python_ast(rel: str, text: str) -> list[Finding]:
             if add is not None and node.target.id in env:
                 env[node.target.id] += add
             return
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) \
-                and node.value is not None:
+        if isinstance(node, ast.AnnAssign) and node.value is not None:
             visit(node.value, env, b64_vars)
-            value = fold(node.value, env)
-            if value is not None:
-                env[node.target.id] = value
+            if isinstance(node.target, ast.Name):
+                ref = _dangerous_ref(node.value)
+                if ref:
+                    func_alias[node.target.id] = ref
+                value = fold(node.value, env)
+                if value is not None:
+                    env[node.target.id] = value
+            elif isinstance(node.target, ast.Attribute):
+                ref = _dangerous_ref(node.value)
+                dotted = _dotted(node.target)
+                if ref and dotted:
+                    attr_alias[dotted] = ref
             return
         if isinstance(node, ast.Call):
             for child in ast.iter_child_nodes(node):
@@ -1015,6 +1426,25 @@ _JS_PATTERNS = [
     (r"\bnew\s+vm\.Script\s*\(", "vm.Script 動態執行", "紅"),
     (r"\bimport\s*\(\s*['\"]https?://", "import() 遠端模組", "紅"),
     (r"\bimport\s*\(\s*['\"]data:", "import() data URL 模組", "紅"),
+    (r"\(\s*eval\s*\)\s*\(", "(eval) 間接執行", "紅"),
+    (r"\beval\s*\?\.\s*\(", "eval?.() 間接執行", "紅"),
+    (r"\[\s*eval\s*(?:,\s*\w+\s*)*\]\s*\[\s*0\s*\]\s*\(",
+     "[eval][0] 間接執行", "紅"),
+    (r"\b(?:eval|Function)\s*\.\s*(?:call|apply)\s*\(",
+     "eval.call/apply 間接執行", "紅"),
+    (r"\bReflect\s*\.\s*apply\s*\(\s*(?:eval|Function)\b",
+     "Reflect.apply(eval) 間接執行", "紅"),
+    (r"\bReflect\s*\.\s*get\s*\(\s*(?:globalThis|window|global)"
+     r"\s*,\s*['\"]eval['\"]\s*\)\s*\(",
+     "Reflect.get(globalThis,eval) 執行", "紅"),
+    (r"\.constructor\s*\.\s*constructor\s*\(",
+     "constructor.constructor 動態執行", "紅"),
+    (r"\bsetInterval\s*\(\s*['\"`]", "setInterval 字串執行", "紅"),
+    (r"require\s*\(\s*['\"](?:node:)?vm['\"]\s*\)\s*\.\s*"
+     r"(?:runInThisContext|runInNewContext|runInContext|Script)\b",
+     "node:vm 動態執行", "紅"),
+    (r"new\s*\(?\s*require\s*\(\s*['\"](?:node:)?vm['\"]\s*\)"
+     r"\s*\.\s*Script\s*\)?\s*\(", "node:vm Script 動態執行", "紅"),
 ]
 
 _JS_COMPILED = [(re.compile(p), label, level) for p, label, level in _JS_PATTERNS]
@@ -1117,7 +1547,7 @@ def scan_js(rel: str, text: str) -> list[Finding]:
     template literal 拼接與 String.fromCharCode 組指令後餵
     eval/Function/exec/spawn/setTimeout。"""
     out = []
-    norm = normalize(text)
+    norm = re.sub(r"/\*.*?\*/", " ", normalize(text), flags=re.DOTALL)
     for pat, label, level in _JS_COMPILED:
         m = pat.search(norm)
         if m:
@@ -1125,7 +1555,9 @@ def scan_js(rel: str, text: str) -> list[Finding]:
             out.append(Finding(level, "JS動態執行",
                                f"{rel} 第{line}行 {label}：`{redact(m.group(0))}`"))
     if not any(k in norm for k in ("eval", "Function", "exec", "spawn",
-                                   "setTimeout", "fromCharCode", "vm",
+                                   "setTimeout", "setInterval",
+                                   "fromCharCode", "vm", "child_process",
+                                   "Reflect", "constructor", "window",
                                    "import(", "globalThis")):
         return out
     # import() 非靜態 fail-closed
@@ -1148,6 +1580,96 @@ def scan_js(rel: str, text: str) -> list[Finding]:
             out.append(Finding("紅", "JS動態執行",
                                f"{rel} 第{line}行 setTimeout 非靜態內容"
                                f"（{m_st.group(1)} 來源無法確認，fail-closed）"))
+    # window[k] / globalThis[k]：k 摺得出 "eval" 即紅
+    str_env = {}
+    for m in re.finditer(
+            r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*"
+            r"(['\"])([^'\"]*)\2\s*;", norm):
+        str_env[m.group(1)] = m.group(3)
+    for m in re.finditer(
+            r"\b(?:window|globalThis|global)\s*\[\s*"
+            r"([A-Za-z_$][\w$]*|['\"][^'\"]*['\"]"
+            r"(?:\s*\+\s*['\"][^'\"]*['\"])*)\s*\]\s*\(", norm):
+        key_expr = m.group(1)
+        key = str_env.get(key_expr)
+        if key is None and key_expr[:1] in "'\"":
+            key = "".join(re.findall(r"['\"]([^'\"]*)['\"]", key_expr))
+        if key in ("eval", "Function"):
+            line = norm[:m.start()].count("\n") + 1
+            out.append(Finding(
+                "紅", "JS動態執行",
+                f"{rel} 第{line}行 window/globalThis[鍵] 間接取得 "
+                f"{key} 執行"))
+    # setInterval 非靜態 / setTimeout alias
+    for m in re.finditer(r"\bsetInterval\s*\(\s*([A-Za-z_$][\w$]*)"
+                         r"\s*[,)]", norm):
+        if m.group(1) not in defined_fns:
+            line = norm[:m.start()].count("\n") + 1
+            out.append(Finding(
+                "紅", "JS動態執行",
+                f"{rel} 第{line}行 setInterval 非靜態內容"
+                f"（{m.group(1)} 來源無法確認，fail-closed）"))
+    timer_aliases = {}
+    for m in re.finditer(
+            r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*"
+            r"(?:window\.|globalThis\.)?(setTimeout|setInterval)\s*;",
+            norm):
+        timer_aliases[m.group(1)] = m.group(2)
+    for name, orig in timer_aliases.items():
+        for m in re.finditer(r"\b" + re.escape(name) +
+                             r"\s*\(\s*([^,)]+)", norm):
+            arg = m.group(1).strip()
+            if arg[:1] in "'\"`" or (re.fullmatch(
+                    r"[A-Za-z_$][\w$]*", arg)
+                    and arg not in defined_fns):
+                line = norm[:m.start()].count("\n") + 1
+                out.append(Finding(
+                    "紅", "JS動態執行",
+                    f"{rel} 第{line}行 {orig} alias {name} 執行"
+                    f"非靜態/字串內容（fail-closed）"))
+    # child_process alias / 解構 / import：非靜態指令紅
+    cp_aliases = set()
+    for m in re.finditer(
+            r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*"
+            r"require\s*\(\s*['\"](?:node:)?child_process['\"]\s*\)",
+            norm):
+        cp_aliases.add(m.group(1))
+    for alias in cp_aliases:
+        for m in re.finditer(
+                r"\b" + re.escape(alias) +
+                r"\s*\.\s*(exec|execSync|spawn|spawnSync|execFile)"
+                r"\s*\(\s*([^'\"\)\s][^)]*)", norm):
+            line = norm[:m.start()].count("\n") + 1
+            out.append(Finding(
+                "紅", "JS動態執行",
+                f"{rel} 第{line}行 child_process alias {alias}."
+                f"{m.group(1)} 執行非靜態指令（fail-closed）"))
+    cp_fns = set()
+    for m in re.finditer(
+            r"\b(?:const|let|var)\s*\{([^}]*)\}\s*=\s*require\s*\("
+            r"\s*['\"](?:node:)?child_process['\"]\s*\)", norm):
+        for part in m.group(1).split(","):
+            name = part.split(":")[-1].strip()
+            if name in ("exec", "execSync", "spawn", "spawnSync",
+                        "execFile"):
+                cp_fns.add(name)
+    for m in re.finditer(
+            r"\bimport\s*\{([^}]*)\}\s*from\s*"
+            r"['\"](?:node:)?child_process['\"]", norm):
+        for part in m.group(1).split(","):
+            name = part.split(" as ")[-1].strip()
+            if name in ("exec", "execSync", "spawn", "spawnSync",
+                        "execFile"):
+                cp_fns.add(name)
+    for fn in cp_fns:
+        for m in re.finditer(
+                r"(?<![\w$.])" + re.escape(fn) +
+                r"\s*\(\s*([^'\"\)\s][^)]*)", norm):
+            line = norm[:m.start()].count("\n") + 1
+            out.append(Finding(
+                "紅", "JS動態執行",
+                f"{rel} 第{line}行 child_process 解構 {fn} 執行"
+                f"非靜態指令（fail-closed）"))
     env: dict = {}
     for m in re.finditer(
             r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*([^;\n]+);", norm):
@@ -1240,21 +1762,62 @@ def reputation_findings(meta: dict, now=None) -> list[Finding]:
     return out
 
 
+_BINARY_MAGICS = (
+    b"\x7fELF",                      # ELF
+    b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",   # Mach-O 32
+    b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe",   # Mach-O 64
+    b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",   # Mach-O fat / Java class
+    b"\xca\xfe\xba\xbf",           # Mach-O fat 64
+    b"MZ",                           # PE/EXE/DLL
+    b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08",  # zip/jar/whl/pyz 改名
+    b"\x00asm",                     # wasm
+    b"\x1f\x8b",                   # gzip/tgz
+    b"BZh", b"\xfd7zXZ\x00", b"7z\xbc\xaf\x27\x1c", b"Rar!",
+    b"\x28\xb5\x2f\xfd",          # zstd
+    b"\x89PNG", b"\xff\xd8\xff", b"GIF8", b"%PDF",
+    b"SQLite format 3\x00",
+)
+_V7_BINARY_MAGICS = (b"\x7fELF", b"\xfe\xed\xfa\xce",
+                     b"\xcf\xfa\xed\xfe", b"MZ")
+
+
+def _has_binary_magic(data: bytes) -> bool:
+    return any(data.startswith(m) for m in _BINARY_MAGICS) or \
+        (len(data) > 262 and data[257:262] == b"ustar")
+
+
+def _is_text_data(data: bytes) -> bool:
+    """文字判定看內容不看副檔名：可 UTF-8 解碼、無 NUL、可列印比例高。
+    非文字一律完整性黃封頂（未知副檔名 binary 不再綠）。"""
+    if not data:
+        return True
+    if b"\x00" in data:
+        return False
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    printable = sum(c.isprintable() or c in "\n\r\t" for c in text)
+    return printable >= len(text) * 0.95
+
+
 def is_executable(p: Path, data: bytes) -> tuple[bool, str | None]:
-    """可執行判定：副檔名 / shebang / 執行位元 / magic。回傳 (是否, 直譯器)。"""
+    """可執行判定：副檔名（小寫正規化）/ shebang / 執行位元 / magic。"""
     if data[:2] == b"#!":
         first = data.split(b"\n", 1)[0].decode(errors="replace")
         interp = Path(first[2:].strip().split()[-1]).name if first[2:].strip() else None
         return True, interp
-    if p.suffix in SCRIPT_SUFFIXES:
-        interp = {".py": "python3", ".sh": "bash", ".js": "node",
-                  ".mjs": "node"}.get(p.suffix)
+    suffix = _suffix(p)
+    if suffix in SCRIPT_SUFFIXES:
+        interp = {".py": "python3", ".pyw": "python3", ".sh": "bash",
+                  ".bash": "bash", ".zsh": "zsh", ".js": "node",
+                  ".mjs": "node", ".cjs": "node", ".php": "php",
+                  ".lua": "lua"}.get(suffix)
         return True, interp
-    if data[:4] in (b"\x7fELF", b"\xfe\xed\xfa\xce", b"\xcf\xfa\xed\xfe") \
-            or data[:2] == b"MZ":
+    if _has_binary_magic(data):
         return True, "binary"
     try:
-        if os.access(p, os.X_OK) and p.suffix == "":
+        if os.access(p, os.X_OK) and suffix in ("", ".dat", ".bin"):
             return True, None
     except OSError:
         pass
@@ -1276,8 +1839,16 @@ MAX_EXCLUDED_TOTAL = 50 * 1024 * 1024
 MAX_EXCLUDED_FILES = 5000
 # 非文字可執行格式：內容無法掃描，完整性黃封頂；SKILL.md 引用即紅；
 # 落地需 ack（黃燈兩段式）。zip/jar 內含程式、pyc/class/wasm 直接執行。
-BINARY_EXEC_SUFFIXES = {".zip", ".pyc", ".wasm", ".jar", ".class",
-                        ".so", ".dll", ".dylib", ".exe", ".whl", ".egg"}
+BINARY_EXEC_SUFFIXES = {".zip", ".pyc", ".pyo", ".wasm", ".jar", ".class",
+                        ".so", ".dll", ".dylib", ".exe", ".whl", ".egg",
+                        ".tgz", ".tar", ".gz", ".xz", ".bz2", ".7z", ".rar",
+                        ".zst", ".pyz", ".bin", ".com", ".msi", ".dmg",
+                        ".pkg", ".deb", ".rpm", ".o", ".a", ".ko"}
+_V7_BINARY_SUFFIXES = {".zip", ".pyc", ".wasm", ".jar", ".class",
+                       ".so", ".dll", ".dylib", ".exe", ".whl", ".egg"}
+_MEDIA_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico",
+                   ".mp4", ".mov", ".mp3", ".wav", ".pdf", ".ttf",
+                   ".otf", ".woff", ".woff2", ".xlsx", ".docx"}
 
 
 def _stream_hash(path: Path) -> str:
@@ -1298,10 +1869,15 @@ def _head_executable(path: Path) -> bool:
     return exe
 
 
-def _symlink_verdict(rel, target_str, parent, root):
-    """symlink 判定：指向目錄外/排除目錄/oversize/二進位可執行目標
-    一律紅（未掃內容不得經 symlink 進來）；目錄內一般目標附註。"""
+def _symlink_verdict(rel, target_str, parent, root, gate_resolved=()):
+    """symlink 判定：指向目錄外/排除目錄/oversize/二進位/閘門檔
+    （registry/cache）一律紅且不隱藏；目標 magic/非文字內容判定，
+    不只看副檔名。目錄內一般文字目標附註。"""
     target = (parent / target_str).resolve()
+    if target in set(gate_resolved) or target.name in EXCLUDE_FILES:
+        return Finding("紅", "symlink",
+                       f"{rel} symlink 指向閘門檔案 {target.name}"
+                       f"（registry/cache），不隱藏、停手")
     if root not in target.parents and target != root:
         return Finding("紅", "symlink",
                        f"{rel} symlink 指向技能目錄外，不跟隨")
@@ -1321,9 +1897,23 @@ def _symlink_verdict(rel, target_str, parent, root):
                            f"未掃內容，停手")
     except OSError:
         pass
-    if target.suffix in BINARY_EXEC_SUFFIXES:
+    if _suffix(target) in BINARY_EXEC_SUFFIXES:
         return Finding("紅", "symlink",
                        f"{rel} symlink 指向非文字可執行檔 {rel_target}，停手")
+    try:
+        if target.is_file():
+            with target.open("rb") as fh:
+                head = fh.read(8192)
+            if head and (_has_binary_magic(head)
+                         or not _is_text_data(head)):
+                return Finding(
+                    "紅", "symlink",
+                    f"{rel} symlink 目標 {rel_target} 為二進位/非文字"
+                    f"內容（magic 判定），未掃，停手")
+    except OSError:
+        return Finding("黃", "完整性",
+                       f"{rel} symlink 目標讀取失敗，掃描不完整",
+                       integrity=True)
     return None
 
 
@@ -1338,6 +1928,13 @@ def collect_all(skill_dir: Path, gate_files=()):
     files, findings, notes, entries = [], [], [], []
     root = skill_dir.resolve()
     gate_resolved = {Path(g).resolve() for g in gate_files}
+    gate_inodes = set()
+    for g in gate_resolved:
+        try:
+            gst = g.stat()
+            gate_inodes.add((gst.st_dev, gst.st_ino))
+        except OSError:
+            pass
     total = 0
     excluded_exe = []
     excluded_total = 0
@@ -1363,7 +1960,8 @@ def collect_all(skill_dir: Path, gate_files=()):
                                 "hash": hashlib.sha256(
                                     target_str.encode()).hexdigest(),
                                 "size": 0, "target": target_str, "exe": False})
-                verdict = _symlink_verdict(rel, target_str, dp.parent, root)
+                verdict = _symlink_verdict(rel, target_str, dp.parent, root,
+                                           gate_resolved)
                 if verdict:
                     findings.append(verdict)
                 else:
@@ -1386,6 +1984,10 @@ def collect_all(skill_dir: Path, gate_files=()):
                                             ("symlink:" + t).encode()
                                         ).hexdigest(),
                                         "size": 0, "target": t, "exe": False})
+                        verdict = _symlink_verdict(rel, t, sp.parent, root,
+                                                   gate_resolved)
+                        if verdict:
+                            findings.append(verdict)
                         sub_dirs.remove(sd)
                 for name in sorted(sub_files):
                     sp = Path(sub_dir) / name
@@ -1397,7 +1999,8 @@ def collect_all(skill_dir: Path, gate_files=()):
                                             ("symlink:" + t).encode()
                                         ).hexdigest(),
                                         "size": 0, "target": t, "exe": False})
-                        verdict = _symlink_verdict(rel, t, sp.parent, root)
+                        verdict = _symlink_verdict(rel, t, sp.parent, root,
+                                                   gate_resolved)
                         if verdict:
                             findings.append(verdict)
                         continue
@@ -1447,7 +2050,7 @@ def collect_all(skill_dir: Path, gate_files=()):
                             f"hash 不完整", integrity=True))
                         continue
                     exe = _head_executable(sp) or \
-                        sp.suffix in BINARY_EXEC_SUFFIXES
+                        _suffix(sp) in BINARY_EXEC_SUFFIXES
                     if exe:
                         excluded_exe.append(rel)
                     entries.append({"rel": rel, "kind": "excluded",
@@ -1461,8 +2064,6 @@ def collect_all(skill_dir: Path, gate_files=()):
         for name in sorted(filenames):
             p = Path(dirpath) / name
             rel = str(p.relative_to(skill_dir))
-            if p.resolve() in gate_resolved:
-                continue
             if p.is_symlink():
                 target_str = os.readlink(p)
                 target = (p.parent / target_str).resolve()
@@ -1470,11 +2071,14 @@ def collect_all(skill_dir: Path, gate_files=()):
                                 "hash": hashlib.sha256(
                                     target_str.encode()).hexdigest(),
                                 "size": 0, "target": target_str, "exe": False})
-                verdict = _symlink_verdict(rel, target_str, p.parent, root)
+                verdict = _symlink_verdict(rel, target_str, p.parent, root,
+                                           gate_resolved)
                 if verdict:
                     findings.append(verdict)
                 else:
                     notes.append(f"{rel} 為目錄內 symlink，未跟隨掃描目標")
+                continue
+            if p.resolve() in gate_resolved:
                 continue
             try:
                 st = p.lstat()
@@ -1494,10 +2098,29 @@ def collect_all(skill_dir: Path, gate_files=()):
                     f"{rel} 為特殊檔案（FIFO/裝置等），未開啟未掃",
                     integrity=True))
                 continue
-            size = p.stat().st_size
+            if st.st_nlink > 1:
+                if (st.st_dev, st.st_ino) in gate_inodes:
+                    findings.append(Finding(
+                        "紅", "hardlink",
+                        f"{rel} 為閘門檔案（registry/cache）的 hardlink，"
+                        f"停手"))
+                else:
+                    findings.append(Finding(
+                        "黃", "完整性",
+                        f"{rel} 為 hardlink（nlink={st.st_nlink}），"
+                        f"內容可能與目錄外共用，審查不完整",
+                        integrity=True))
+            size = st.st_size
             if size > MAX_FILE:
+                try:
+                    digest = _stream_hash(p)
+                except OSError as e:
+                    findings.append(Finding(
+                        "黃", "完整性", f"{rel} 讀取失敗（{e}），掃描不完整",
+                        integrity=True))
+                    continue
                 entries.append({"rel": rel, "kind": "oversize",
-                                "hash": _stream_hash(p), "size": size,
+                                "hash": digest, "size": size,
                                 "path": str(p), "exe": _head_executable(p),
                                 "mode": st.st_mode & 0o777})
                 findings.append(Finding(
@@ -1506,8 +2129,15 @@ def collect_all(skill_dir: Path, gate_files=()):
                     f"（串流 hash 已進基準，漂移看得見）", integrity=True))
                 continue
             if total + size > MAX_SCAN_TOTAL:
+                try:
+                    digest = _stream_hash(p)
+                except OSError as e:
+                    findings.append(Finding(
+                        "黃", "完整性", f"{rel} 讀取失敗（{e}），掃描不完整",
+                        integrity=True))
+                    continue
                 entries.append({"rel": rel, "kind": "unscanned",
-                                "hash": _stream_hash(p), "size": size,
+                                "hash": digest, "size": size,
                                 "path": str(p), "exe": _head_executable(p),
                                 "mode": st.st_mode & 0o777})
                 findings.append(Finding(
@@ -1515,17 +2145,39 @@ def collect_all(skill_dir: Path, gate_files=()):
                     f"{rel} 因掃描總量上限未掃（hash 已進基準）",
                     integrity=True))
                 continue
-            data = p.read_bytes()
+            try:
+                data = p.read_bytes()
+            except OSError as e:
+                # walk 後讀取失敗：完整性黃，不 crash、不假綠
+                findings.append(Finding(
+                    "黃", "完整性", f"{rel} 讀取失敗（{e}），掃描不完整",
+                    integrity=True))
+                entries.append({"rel": rel, "kind": "unscanned",
+                                "hash": hashlib.sha256(
+                                    f"unreadable:{rel}".encode()
+                                ).hexdigest(),
+                                "size": size, "exe": False,
+                                "mode": st.st_mode & 0o777})
+                continue
             total += len(data)
             exe, interp = is_executable(p, data)
-            if p.suffix in BINARY_EXEC_SUFFIXES or interp == "binary":
+            if _suffix(p) in BINARY_EXEC_SUFFIXES or interp == "binary" \
+                    or not _is_text_data(data):
+                # 所有非文字檔一律完整性黃封頂，不只已知 binary suffix。
+                # v7_as_file：v7 會把此檔當文字檔進 hash，雙算遷移用。
+                v7_as_file = _suffix(p) not in _V7_BINARY_SUFFIXES and \
+                    not any(data.startswith(m)
+                            for m in _V7_BINARY_MAGICS)
                 entries.append({"rel": rel, "kind": "binary",
                                 "hash": hashlib.sha256(data).hexdigest(),
-                                "size": size, "path": str(p), "exe": True,
-                                "mode": st.st_mode & 0o777})
+                                "size": size, "path": str(p),
+                                "exe": bool(exe) or _suffix(p) in
+                                BINARY_EXEC_SUFFIXES,
+                                "mode": st.st_mode & 0o777,
+                                "v7_as_file": v7_as_file})
                 findings.append(Finding(
                     "黃", "二進位檔",
-                    f"{rel} 為非文字可執行格式，內容未掃（完整性封頂黃；"
+                    f"{rel} 為非文字檔，內容未掃（完整性封頂黃；"
                     f"SKILL.md 引用即紅，落地需 ack）", integrity=True))
                 continue
             files.append((rel, p, data, exe, interp))
@@ -1555,7 +2207,8 @@ def excluded_reference_findings(files, entries):
     - SKILL.md 引用非文字可執行檔（binary entry）→ 紅。"""
     out = []
     excluded = [e for e in entries if e["kind"] == "excluded"]
-    binaries = [e for e in entries if e["kind"] == "binary"]
+    binaries = [e for e in entries if e["kind"] in
+                ("binary", "oversize", "unscanned", "special")]
     exec_ctx = re.compile(
         r"\b(node|python3?|bash|zsh|sh|perl|ruby|run|execute|exec|"
         r"import|require|load|執行|運行|跑)\b|\./", re.IGNORECASE)
@@ -1565,18 +2218,27 @@ def excluded_reference_findings(files, entries):
         r"\b(runpy|importlib|__import__|exec|eval|subprocess|"
         r"child_process|SourceFileLoader|spec_from_file_location)\b")
     for rel, _p, data, exe, _i in files:
-        if Path(rel).suffix not in TEXT_SUFFIXES and not exe:
-            continue
         if Path(rel).name == ".gitignore":
             continue
         text = data.decode("utf-8", errors="replace")
         if rel == "SKILL.md":
             for b in binaries:
-                if b["rel"] in text or Path(b["rel"]).name in text:
-                    out.append(Finding(
-                        "紅", "二進位檔引用",
-                        f"SKILL.md 指示使用非文字可執行檔 {b['rel']}，"
-                        f"內容未掃，停手"))
+                name = Path(b["rel"]).name
+                idx = text.find(b["rel"])
+                if idx < 0:
+                    idx = text.find(name)
+                if idx < 0:
+                    continue
+                # 媒體/文件檔單純嵌入引用只封頂黃（collect 已給）；
+                # 可執行/未知 binary 被引用、或媒體檔有執行語境，紅。
+                window = text[max(0, idx - 80):idx + len(name) + 40]
+                if _suffix(b["rel"]) in _MEDIA_SUFFIXES and \
+                        not b.get("exe") and not exec_ctx.search(window):
+                    continue
+                out.append(Finding(
+                    "紅", "二進位檔引用",
+                    f"SKILL.md 指示使用未掃檔案 {b['rel']}，"
+                    f"內容未掃，停手"))
         if not excluded:
             continue
         # 具體檔案引用：不看副檔名，引用即紅（未掃內容被指示使用）
@@ -1626,21 +2288,43 @@ def excluded_reference_findings(files, entries):
     return out
 
 
-def content_hash(files, entries=()) -> str:
-    """長度前綴防構造歧義。涵蓋已掃檔案內容 + hash_entries
-    （排除目錄/oversize/symlink/unscanned 的 rel+kind+內容hash/目標）。"""
+def content_hash(files, entries=(), version=None) -> str:
+    """長度前綴防構造歧義。version=2（現行）：網域分隔+entry 的
+    target/exe 一併進 hash。version=1：v7 演算法（執行位元進
+    hash）；version=0：v6 以前演算法（無 mode）。雙算對帳用，
+    含舊版會當文字檔的非文字檔（v7_as_file）還原成檔案貢獻
+    ——內容未變時舊 hash 與舊基準一致，不假漂移。"""
+    version = HASH_VERSION if version is None else version
     h = hashlib.sha256()
-    for rel, _p, data, _e, _i in sorted(files, key=lambda x: x[0]):
+    if version >= 2:
+        h.update(b"skill-check-hash-v2\x00")
+    file_rows = [(rel, _p, data, _e) for rel, _p, data, _e, _i in files]
+    entry_rows = list(entries)
+    if version in (0, 1):
+        rest = []
+        for e in entry_rows:
+            if e.get("v7_as_file") and e.get("path"):
+                try:
+                    data = Path(e["path"]).read_bytes()
+                except OSError:
+                    rest.append(e)
+                    continue
+                file_rows.append((e["rel"], Path(e["path"]), data,
+                                  bool(e.get("exe"))))
+            else:
+                rest.append(e)
+        entry_rows = rest
+    for rel, _p, data, _e in sorted(file_rows, key=lambda x: x[0]):
         rb = rel.encode()
         h.update(len(rb).to_bytes(4, "big")); h.update(rb)
         h.update(len(data).to_bytes(8, "big")); h.update(data)
-        # 執行位元進 hash：chmod +x 是內容變更，漂移要看得見
-        try:
-            mode = _p.lstat().st_mode & 0o111
-        except Exception:
-            mode = 0o111 if _e else 0
-        h.update(int(mode).to_bytes(2, "big"))
-    for e in sorted(entries, key=lambda x: x["rel"]):
+        if version >= 1:
+            try:
+                mode = _p.lstat().st_mode & 0o111
+            except Exception:
+                mode = 0o111 if _e else 0
+            h.update(int(mode).to_bytes(2, "big"))
+    for e in sorted(entry_rows, key=lambda x: x["rel"]):
         rb = e["rel"].encode()
         h.update(len(rb).to_bytes(4, "big")); h.update(rb)
         kb = e["kind"].encode()
@@ -1648,15 +2332,18 @@ def content_hash(files, entries=()) -> str:
         hb = e["hash"].encode()
         h.update(len(hb).to_bytes(4, "big")); h.update(hb)
         h.update(int(e.get("size") or 0).to_bytes(8, "big"))
-        h.update(int((e.get("mode") or 0) & 0o111).to_bytes(2, "big"))
+        if version >= 1:
+            h.update(int((e.get("mode") or 0) & 0o111).to_bytes(2, "big"))
+        if version >= 2:
+            tb = (e.get("target") or "").encode()
+            h.update(len(tb).to_bytes(4, "big")); h.update(tb)
+            h.update(b"\x01" if e.get("exe") else b"\x00")
     return h.hexdigest()
 
 
 def detect_capabilities(files, solicits: bool) -> list[str]:
     caps = set()
     for rel, _p, data, exe, _i in files:
-        if Path(rel).suffix not in TEXT_SUFFIXES and not exe:
-            continue
         text = normalize(data.decode("utf-8", errors="replace"))
         low = text.lower()
         for cap, pats in _CAP_COMPILED.items():
@@ -1951,8 +2638,8 @@ def download_github(url: str, tmp: Path):
                                  "hash": b.get("sha") or "",
                                  "size": b.get("size") or 0,
                                  "mode": 0o755 if b.get("mode") == "100755" else 0o644,
-                                 "exe": Path(rel).suffix in SCRIPT_SUFFIXES
-                                 or Path(rel).suffix in BINARY_EXEC_SUFFIXES})
+                                 "exe": _suffix(rel) in SCRIPT_SUFFIXES
+                                 or _suffix(rel) in BINARY_EXEC_SUFFIXES})
             got += 1
             continue
         if (b.get("size") or 0) > MAX_FILE:
@@ -1960,8 +2647,8 @@ def download_github(url: str, tmp: Path):
                                  "hash": b.get("sha") or "",
                                  "size": b.get("size") or 0,
                                  "mode": 0o755 if b.get("mode") == "100755" else 0o644,
-                                 "exe": Path(rel).suffix in SCRIPT_SUFFIXES
-                                 or Path(rel).suffix in BINARY_EXEC_SUFFIXES})
+                                 "exe": _suffix(rel) in SCRIPT_SUFFIXES
+                                 or _suffix(rel) in BINARY_EXEC_SUFFIXES})
             findings.append(Finding(
                 "黃", "檔案過大",
                 f"{rel} 超過 {MAX_FILE // 1024 // 1024}MB，未下載未掃"
@@ -2035,6 +2722,77 @@ def registry_path() -> Path:
 def reaudit_cache_path(reg: Path) -> Path:
     return reg.parent / "reaudit-cache.json"
 
+def _registry_type_error(rec):
+    """registry 巢狀型別驗證：錯型別回欄位名（紅燈訊息，不 crash）。
+    bool 是 int 子類，須先擋。"""
+    def is_int(v):
+        return isinstance(v, int) and not isinstance(v, bool)
+
+    for field in ("type", "identity", "hash", "reason", "ack_reason",
+                  "chain", "gate_version", "gate_hash", "name", "source",
+                  "date", "light", "commit_sha", "installed_to",
+                  "installed_from", "cache_digest"):
+        if field in rec and rec[field] is not None and \
+                not isinstance(rec[field], str):
+            return field
+    for field in ("capabilities", "finding_types", "finding_keys"):
+        if field in rec and rec[field] is not None:
+            if not isinstance(rec[field], list) or not all(
+                    isinstance(x, str) for x in rec[field]):
+                return field
+    for field in ("repo_id", "owner_id", "hash_version", "skills",
+                   "cache_hits", "no_baseline", "baseline_no_sandbox",
+                   "baseline_incomplete", "provenance_unknown"):
+        if field in rec and rec[field] is not None and \
+                not is_int(rec[field]):
+            return field
+    for field in ("audit_complete", "cache_poisoned"):
+        if field in rec and rec[field] is not None and \
+                not isinstance(rec[field], bool):
+            return field
+    prov = rec.get("provenance")
+    if prov is not None:
+        if not isinstance(prov, dict):
+            return "provenance"
+        for field in ("owner", "repo", "source"):
+            if field in prov and prov[field] is not None and \
+                    not isinstance(prov[field], str):
+                return f"provenance.{field}"
+        for field in ("repo_id", "owner_id"):
+            if field in prov and prov[field] is not None and \
+                    not is_int(prov[field]):
+                return f"provenance.{field}"
+        if "archived" in prov and prov["archived"] is not None and \
+                not isinstance(prov["archived"], bool):
+            return "provenance.archived"
+    sb = rec.get("sandbox")
+    if sb is not None:
+        if not isinstance(sb, dict):
+            return "sandbox"
+        for field in ("scripts_run", "network_attempts"):
+            if field in sb and sb[field] is not None and \
+                    not is_int(sb[field]):
+                return f"sandbox.{field}"
+        if "bait_touched" in sb and sb["bait_touched"] is not None and \
+                not isinstance(sb["bait_touched"], bool):
+            return "sandbox.bait_touched"
+        for field in ("writes", "subprocesses"):
+            if field in sb and sb[field] is not None and (
+                    not isinstance(sb[field], list) or not all(
+                        isinstance(x, str) for x in sb[field])):
+                return f"sandbox.{field}"
+        if "isolation" in sb and sb["isolation"] is not None and \
+                not isinstance(sb["isolation"], str):
+            return "sandbox.isolation"
+    counts = rec.get("counts") or rec.get("system_counts")
+    if counts is not None:
+        if not isinstance(counts, dict) or not all(
+                isinstance(k, str) and is_int(v)
+                for k, v in counts.items()):
+            return "counts"
+    return None
+
+
 def read_registry(reg: Path):
     """回傳 (records, error)。壞行或 chain 斷裂 = error（紅燈）。
     無 chain 的舊格式行標記 _chained=False，永不作 approved/ack
@@ -2057,15 +2815,10 @@ def read_registry(reg: Path):
         if not isinstance(rec, dict):
             return records, (f"registry 第{n}行損壞（應為 JSON 物件，"
                              f"收到 {type(rec).__name__}），基準不可信")
-        for field, types in (("type", str), ("identity", str),
-                             ("hash", str), ("reason", str),
-                             ("chain", str), ("gate_version", str),
-                             ("capabilities", list),
-                             ("finding_types", list)):
-            if field in rec and rec[field] is not None and \
-                    not isinstance(rec[field], types):
-                return records, (f"registry 第{n}行損壞（欄位 {field} "
-                                 f"型別錯誤），基準不可信")
+        bad = _registry_type_error(rec)
+        if bad:
+            return records, (f"registry 第{n}行損壞（欄位 {bad} "
+                             f"型別錯誤），基準不可信")
         chain = rec.get("chain")
         if chain:
             body = {k: v for k, v in rec.items() if k != "chain"}
@@ -2134,27 +2887,70 @@ def validate_ack_reason(reason):
         return False, f"ack 理由過短（{len(r)} 字，至少 12 字且須具體說明判讀依據）"
     if r.lower() in _VAGUE_ACK or len(set(r)) < 6:
         return False, "ack 理由空泛，須具體說明判讀依據（哪一條命中、為何接受）"
+    digits = sum(c.isdigit() for c in r)
+    if digits and digits / len(r) > 0.5:
+        return False, "ack 理由為純數字填充，須具體說明判讀依據"
+    if re.fullmatch(r"[\d\s.,_\-/:]+", r):
+        return False, "ack 理由為純數字填充，須具體說明判讀依據"
+    words = re.findall(r"[A-Za-z]{2,}|[\u4e00-\u9fff]", r)
+    if len(words) >= 6 and len(set(words)) / len(words) < 0.35:
+        return False, "ack 理由重複填充，須具體說明判讀依據"
     return True, ""
 
 
 def finding_types(findings) -> list:
-    """命中類型清單（cat 集合）：ack/核准只清除清單內類型，
-    新類型命中（閘門升級新偵測）必須重問。"""
+    """命中類型清單（cat 集合），供報告/舊欄位相容。"""
     return sorted({f.cat for f in findings if f.level in ("紅", "黃")})
 
 
+def finding_key(finding) -> str:
+    """ack 粒度：等級+類別+desc hash 綁定具體命中。"""
+    digest = hashlib.sha256(
+        f"{finding.cat}|{finding.level}|{finding.desc}".encode()
+    ).hexdigest()[:24]
+    return f"{finding.level}|{finding.cat}|{digest}"
+
+
+def finding_keys(findings) -> list:
+    return sorted({finding_key(f) for f in findings
+                   if f.level in ("紅", "黃")})
+
+
 def ack_clears(rec, finding) -> bool:
-    """ack 清除判定：綁 gate_version（舊版 ack 不清除新版命中）+
-    命中類型清單（新類型重問）+ 理由合格。完整性永不清除。"""
+    """ack 清除判定：綁 gate_version + 閘門程式 hash + 具體命中
+    （等級+類別+desc hash）+ 理由合格。完整性永不清除；未跑沙箱
+    的 ack 不得清除誘餌外傳紅。ack 來源未驗證（CLI 分辨不了人/
+    agent），只作紀錄不稱人工覆寫。"""
     if finding.integrity:
         return False
     if not rec or rec.get("gate_version") != VERSION:
         return False
+    if rec.get("gate_hash") != gate_hash():
+        return False
     if not validate_ack_reason(rec.get("reason") or
                                rec.get("ack_reason"))[0]:
         return False
-    types = rec.get("finding_types")
-    return isinstance(types, list) and finding.cat in types
+    keys = rec.get("finding_keys")
+    if not isinstance(keys, list) or finding_key(finding) not in keys:
+        return False
+    if finding.cat == "沙箱" and "誘餌" in finding.desc:
+        sb = rec.get("sandbox") or {}
+        if not sb.get("scripts_run"):
+            return False
+    return True
+
+
+def baseline_clears(rec, finding) -> bool:
+    """已核准基準清除黃命中：同 gate_version+程式 hash+具體命中。
+    紅命中不走此路（須 ack 本身符合，見 ack_clears）。"""
+    if finding.integrity or finding.level != "黃":
+        return False
+    if not rec or rec.get("gate_version") != VERSION:
+        return False
+    if rec.get("gate_hash") != gate_hash():
+        return False
+    keys = rec.get("finding_keys")
+    return isinstance(keys, list) and finding_key(finding) in keys
 
 
 def cache_digest(skills: dict) -> str:
@@ -2346,10 +3142,40 @@ def sandbox_trial(skill_dir: Path, files, fast: bool):
             continue
         with tempfile.TemporaryDirectory(prefix="skill-sandbox-") as td:
             work = Path(td) / "work"
-            # 排除目錄不進沙箱副本：未掃內容不得被主腳本執行
-            # symlinks=True 不跟隨：指向外面的 symlink 只複製連結本身
+            # 排除目錄/閘門檔（registry/cache，含 hardlink 同 inode）
+            # 不進沙箱副本；FIFO/特殊檔不複製（防掛死）；
+            # symlinks=True 不跟隨。
+            gate_inodes = set()
+            for g in (registry_path(),
+                      reaudit_cache_path(registry_path())):
+                try:
+                    gst = g.stat()
+                    gate_inodes.add((gst.st_dev, gst.st_ino))
+                except OSError:
+                    pass
+
+            def _sandbox_ignore(dirpath, names):
+                ignored = []
+                for name in names:
+                    if name in EXCLUDE_DIRS or name in EXCLUDE_FILES:
+                        ignored.append(name)
+                        continue
+                    cand = Path(dirpath) / name
+                    try:
+                        cst = cand.lstat()
+                    except OSError:
+                        ignored.append(name)
+                        continue
+                    if not (stat.S_ISREG(cst.st_mode)
+                            or stat.S_ISDIR(cst.st_mode)
+                            or stat.S_ISLNK(cst.st_mode)):
+                        ignored.append(name)
+                    elif (cst.st_dev, cst.st_ino) in gate_inodes:
+                        ignored.append(name)
+                return ignored
+
             shutil.copytree(skill_dir, work, symlinks=True,
-                            ignore=shutil.ignore_patterns(*EXCLUDE_DIRS))
+                            ignore=_sandbox_ignore)
             before = _snapshot_hashes(work)
             profile_path = None
             if backend == "sandbox-exec":
@@ -2381,12 +3207,42 @@ def sandbox_trial(skill_dir: Path, files, fast: bool):
                         proc.wait(timeout=5)
                     except subprocess.TimeoutExpired:
                         pass
+            out_size = out_path.stat().st_size \
+                if out_path.is_file() else 0
             with out_path.open("rb") as out_f:
                 out = out_f.read(MAX_SANDBOX_OUTPUT).decode(errors="replace")
+            if out_size > MAX_SANDBOX_OUTPUT:
+                findings.append(Finding(
+                    "黃", "沙箱",
+                    f"試跑 {rel}：stdout 輸出 {out_size} bytes 超過上限"
+                    f"已截斷，輸出量測不完整", integrity=True))
             summary["scripts_run"] += 1
             after = _snapshot_hashes(work)
-            writes = sorted(_safe_write_name(k) for k in after
-                            if before.get(k) != after[k])
+            changed = [k for k in after if before.get(k) != after[k]]
+            # writes 內容查誘餌 + 切塊檔名（誘餌拆進多個檔名）偵測
+            bait_writes = False
+            for k in changed:
+                cand = work / k
+                try:
+                    if cand.is_file() and not cand.is_symlink() and \
+                            cand.stat().st_size <= MAX_FILE:
+                        content = cand.read_bytes().decode(
+                            errors="replace")
+                        if bait_variants(content):
+                            bait_writes = True
+                except OSError:
+                    pass
+            chunk_names = []
+            for k in changed:
+                stem = Path(k).stem
+                if any(len(stem) >= 8 and stem in v
+                       for v in bait_values):
+                    chunk_names.append(k)
+            bait_chunked = bool(chunk_names) and sum(
+                len(Path(k).stem) for k in chunk_names) >= 16
+            writes = sorted(
+                "[誘餌切塊檔名已遮罩]" if k in chunk_names
+                else _safe_write_name(k) for k in changed)
             summary["writes"] += [f"{rel}→{w}" for w in writes]
             trace_text = ""
             if trace.is_file():
@@ -2415,6 +3271,14 @@ def sandbox_trial(skill_dir: Path, files, fast: bool):
                     execs.append(Path(m.group(1)).name)
             summary["network_attempts"] += len(connects)
             summary["subprocesses"] += execs
+            if bait_writes or bait_chunked:
+                summary["bait_touched"] = True
+                findings.append(Finding(
+                    "紅", "沙箱",
+                    f"試跑 {rel}：假誘餌金鑰出現在沙箱寫入"
+                    f"{'內容' if bait_writes else ''}"
+                    f"{'與切塊檔名' if bait_chunked else ''}，"
+                    f"疑似竊取外傳，停手"))
             if bait_trace:
                 summary["bait_touched"] = True
                 findings.append(Finding("紅", "沙箱",
@@ -2447,22 +3311,24 @@ def _scan_skill_files(files, want_domains=False):
     回傳 (findings, solicits, domains, notes)。"""
     findings, solicits, domains, notes = [], False, {}, []
     for rel, _p, data, exe, interp in files:
-        if Path(rel).suffix not in TEXT_SUFFIXES and not exe:
-            notes.append(f"{rel} 為非文字檔，未掃內容")
-            continue
+        # files 只含文字檔（非文字已在 collect 封頂黃）；未知/大寫
+        # 副檔名的文字檔照掃，不再以副檔名跳過。
         text = data.decode("utf-8", errors="replace")
         for f in scan_text(rel, text, executable=exe):
             findings.append(f)
             if f.cat == "索取憑證":
                 solicits = True
-        suffix = Path(rel).suffix
+        suffix = _suffix(rel)
         if suffix == ".py" or interp in ("python3", "python"):
             if any(k in text for k in ("eval", "exec", "compile", "getattr",
                                        "import", "subprocess", "system",
                                        "popen", "spawn", "pty", "map(",
-                                       "partial", "vars(", "globals(")):
+                                       "partial", "vars(", "globals(",
+                                       "ctypes", "__builtins__", "setattr",
+                                       "lambda", "CDLL")):
                 findings += scan_python_ast(rel, text)
-        elif suffix in (".js", ".mjs", ".ts"):
+        elif suffix in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+                        ".html", ".htm"):
             findings += scan_js(rel, text)
         if want_domains:
             for url in URL_RE.findall(normalize(text)):
@@ -2493,14 +3359,15 @@ def reaudit(root: Path) -> int:
         print(f"🔴 紅燈：{reg_error}")
         return 20
     approved: dict[str, dict] = {}
-    acks: dict[tuple, dict] = {}
+    acks: dict[tuple, list] = {}
     for r in trusted(records):
         if r.get("type") == "approved" and r.get("identity"):
             approved[r["identity"]] = r
         if r.get("type") == "ack" and r.get("identity"):
             ok, _ = validate_ack_reason(r.get("reason"))
             if ok:
-                acks[(r["identity"], r.get("hash"))] = r
+                acks.setdefault((r["identity"], r.get("hash")),
+                                []).append(r)
     # repo_id 全域查：同一 repo_id 對到不同 owner/repo = 轉讓/搶註
     repo_id_owners = {}
     for ident, base in approved.items():
@@ -2518,11 +3385,14 @@ def reaudit(root: Path) -> int:
     unchained = sum(1 for r in records if not r.get("_chained")
                     and r.get("type") in ("approved", "ack"))
     cache_file = reaudit_cache_path(reg)
-    cache = {"gate_version": VERSION, "skills": {}}
+    cache = {"gate_version": VERSION, "gate_hash": gate_hash(),
+             "skills": {}}
     cache_poisoned = False
     try:
         loaded = json.loads(cache_file.read_text(encoding="utf-8"))
-        if loaded.get("gate_version") == VERSION and loaded.get("skills"):
+        if loaded.get("gate_version") == VERSION and \
+                loaded.get("gate_hash") == gate_hash() and \
+                loaded.get("skills"):
             digests = [r.get("cache_digest") for r in trusted(records)
                        if r.get("type") == "reaudit-cache"]
             if not digests or digests[-1] != cache_digest(loaded["skills"]):
@@ -2533,7 +3403,13 @@ def reaudit(root: Path) -> int:
         pass
     skill_dirs = [root] if (root / "SKILL.md").is_file() else sorted(
         d for d in root.iterdir() if d.is_dir() and (d / "SKILL.md").is_file())
+    if not skill_dirs:
+        print(f"🔴 紅燈：複審目錄 {root} 找不到任何技能（0 支），"
+              f"不假報平安，停手確認路徑。")
+        return 20
     counts = {"綠": 0, "黃": 0, "紅": 0}
+    system_counts = {"黃": 0, "紅": 0}
+    migrated_count = 0
     split = {"完整綠": 0, "已ack綠": 0, "基準不完整黃": 0}
     lines, cache_hits = [], 0
     no_baseline = baseline_no_sandbox = provenance_unknown = 0
@@ -2562,14 +3438,36 @@ def reaudit(root: Path) -> int:
         # cache hit 也合併當次 collect findings（symlink/oversize 等）
         findings = collect_findings + scan_findings
         baseline = approved.get(identity)
-        ack = acks.get((identity, digest))
+        ack_list = acks.get((identity, digest), [])
         markers = []
+        baseline_match = bool(baseline
+                              and baseline.get("hash") == digest)
+        if baseline and not baseline_match and \
+                baseline.get("hash_version") in (None, 1) and \
+                baseline.get("hash") in (
+                    content_hash(files, entries, version=1),
+                    content_hash(files, entries, version=0)):
+            # hash 格式遷移：v1 雙算一致 = 內容未變，自動遷移基準
+            # 到 v2（保留原 gate_version/audit_complete，不升級信任），
+            # 不報假漂移。
+            migrated = {k: v for k, v in baseline.items()
+                        if k not in ("chain", "_chained")}
+            migrated.update({
+                "hash": digest, "hash_version": HASH_VERSION,
+                "migrated_from_hash": baseline.get("hash"),
+                "date": datetime.now().astimezone().isoformat(
+                    timespec="seconds")})
+            append_registry(reg, migrated)
+            approved[identity] = baseline = migrated
+            baseline_match = True
+            migrated_count += 1
+            markers.append("hash 格式遷移至 v2（內容未變）")
         if baseline is None:
             drift = "無核准基準"
             no_baseline += 1
             findings = findings + [Finding(
                 "黃", "無核准基準", "無核准基準，不計綠；先審查建基準")]
-        elif baseline.get("hash") != digest:
+        elif not baseline_match:
             prev_caps = baseline.get("capabilities") or []
             new_caps = [c for c in caps if c not in prev_caps]
             dangerous = [c for c in new_caps if c in ("連外", "索取憑證")]
@@ -2583,7 +3481,9 @@ def reaudit(root: Path) -> int:
                     "黃", "hash 漂移", "內容與核准基準不同，未核准變更")]
                 drift = "hash 漂移"
         else:
-            drift = "與核准基準一致"
+            drift = ("與核准基準一致（hash 格式遷移，內容未變）"
+                     if migrated_count and markers and
+                     "格式遷移" in markers[-1] else "與核准基準一致")
         incomplete_baseline = False
         if baseline is not None:
             prov = baseline.get("provenance") or {}
@@ -2598,11 +3498,11 @@ def reaudit(root: Path) -> int:
             if has_scripts and not sb.get("scripts_run"):
                 baseline_no_sandbox += 1
                 markers.append("基準未跑沙箱")
-            if baseline.get("audit_complete") is False:
+            if baseline.get("audit_complete") is not True:
                 baseline_incomplete += 1
                 incomplete_baseline = True
                 markers.append("基準審查不完整")
-                if baseline.get("hash") == digest:
+                if baseline_match:
                     # 不完整基準不計 headline 綠：封黃（完整性）
                     findings = findings + [Finding(
                         "黃", "完整性",
@@ -2611,24 +3511,23 @@ def reaudit(root: Path) -> int:
         reds = [f for f in findings if f.level == "紅"]
         yellows = [f for f in findings if f.level == "黃"]
         cleared_count = 0
-        if baseline and baseline.get("hash") == digest and (reds or yellows):
-            # ack 綁 gate_version+類型；已核准黃（approved 類型清單，
-            # 同 gate_version）reaudit 不永黃。完整性永不清除。
+        if reds or yellows:
+            # ack 本身須 gate_version+程式 hash+具體命中全符合；
+            # 基準第二分支只清黃且同樣綁定，紅不靠基準存在清除。
             def _cleared(f):
-                if ack and ack_clears(ack, f):
+                if any(ack_clears(r, f) for r in ack_list):
                     return True
-                return (not f.integrity
-                        and baseline.get("gate_version") == VERSION
-                        and isinstance(baseline.get("finding_types"), list)
-                        and f.cat in baseline["finding_types"]
-                        and (f.level == "黃" or ack))
+                return baseline_match and baseline_clears(baseline, f)
             cleared = [f for f in reds + yellows if _cleared(f)]
             cleared_count = len(cleared)
             reds = [f for f in reds if not _cleared(f)]
             yellows = [f for f in yellows if not _cleared(f)]
             if cleared:
-                markers.append(f"已ack {len(cleared)} 條")
-            if yellows and any(f.integrity for f in yellows):
+                kinds = "、".join(sorted(
+                    {f"{f.level}{f.cat}" for f in cleared}))
+                markers.append(
+                    f"已ack {len(cleared)} 條（來源未驗證；清除：{kinds}）")
+            if yellows and any(f.integrity for f in yellows) and ack_list:
                 markers.append("黃已接受（審查不完整）")
         light = "紅" if reds else ("黃" if yellows else "綠")
         counts[light] += 1
@@ -2644,7 +3543,7 @@ def reaudit(root: Path) -> int:
                      + ("（" + "；".join(markers) + "）" if markers else "")
                      + (f"；{top}" if top else ""))
     if cache_poisoned:
-        counts["紅"] += 1
+        system_counts["紅"] += 1
         lines.append("🔴 reaudit-cache.json digest 與 registry chain "
                      "不一致（cache 投毒或損壞），已忽略 cache 重掃，停手檢查")
     try:
@@ -2673,21 +3572,21 @@ def reaudit(root: Path) -> int:
         try:
             meta = fetch_json(f"{github_api_base()}/repos/{owner}/{repo}")
         except Exception as e:
-            counts["黃"] += 1
+            system_counts["黃"] += 1
             repo_lines.append(f"🟡 {owner_repo}：來源 repo 查詢失敗（{e}），"
                               f"對帳不完整")
             continue
         problems = []
         if base.get("repo_id") and meta.get("id") != base["repo_id"]:
             problems.append(("🔴", "repo numeric id 變更（可能搶註/重建）"))
-            counts["紅"] += 1
+            system_counts["紅"] += 1
         if base.get("owner_id") and \
                 (meta.get("owner") or {}).get("id") != base["owner_id"]:
             problems.append(("🔴", "owner numeric id 變更（repo 已轉讓）"))
-            counts["紅"] += 1
+            system_counts["紅"] += 1
         if meta.get("archived"):
             problems.append(("🟡", "來源 repo 已 archived"))
-            counts["黃"] += 1
+            system_counts["黃"] += 1
         if problems:
             repo_lines += [f"{icon} {owner_repo}：{msg}"
                            for icon, msg in problems]
@@ -2695,7 +3594,7 @@ def reaudit(root: Path) -> int:
             repo_lines.append(f"🟢 {owner_repo}：來源 repo 正常"
                               f"（id/archived 對帳通過）")
     for rid, owners in sorted(rotsquat_ids.items()):
-        counts["紅"] += 1
+        system_counts["紅"] += 1
         repo_lines.append(
             f"🔴 repo_id {rid} 全域對到多個 owner/repo "
             f"{sorted(owners)}（轉讓/搶註疑慮），停手確認")
@@ -2714,7 +3613,9 @@ def reaudit(root: Path) -> int:
           f"基準不完整黃 {split['基準不完整黃']}／"
           f"無基準 {no_baseline}／基準未跑沙箱 {baseline_no_sandbox}／"
           f"基準審查不完整 {baseline_incomplete}／"
-          f"provenance unknown {provenance_unknown}"
+          f"provenance unknown {provenance_unknown}／"
+          f"hash 格式遷移 {migrated_count}／"
+          f"系統級紅 {system_counts['紅']}／系統級黃 {system_counts['黃']}"
           + (f"／無chain基準行忽略 {unchained}" if unchained else "") + "）")
     append_registry(reg, {
         "type": "reaudit-cache", "cache_digest": cache_digest(cache["skills"]),
@@ -2723,7 +3624,8 @@ def reaudit(root: Path) -> int:
     append_registry(reg, {
         "type": "reaudit", "identity": f"reaudit:{root.resolve()}",
         "date": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "counts": counts, "skills": len(skill_dirs),
+        "counts": counts, "system_counts": system_counts,
+        "skills": len(skill_dirs),
         "gate_version": VERSION, "elapsed_sec": round(elapsed, 2),
         "cache_hits": cache_hits, "no_baseline": no_baseline,
         "baseline_no_sandbox": baseline_no_sandbox,
@@ -2731,9 +3633,9 @@ def reaudit(root: Path) -> int:
         "provenance_unknown": provenance_unknown,
         "cache_poisoned": cache_poisoned})
     print(f"紀錄：{reg}（reaudit 已記）")
-    if counts["紅"]:
+    if counts["紅"] or system_counts["紅"]:
         return 20
-    if counts["黃"]:
+    if counts["黃"] or system_counts["黃"]:
         return 10
     return 0
 
@@ -2749,24 +3651,31 @@ class _GateArgumentParser(argparse.ArgumentParser):
 
 
 def main() -> int:
-    ap = _GateArgumentParser(add_help=True, description="技能安全審查閘門")
+    ap = _GateArgumentParser(add_help=True, description="技能安全審查閘門",
+                             allow_abbrev=False)
     ap.add_argument("source", nargs="?", help="GitHub URL 或本地路徑")
     ap.add_argument("--fast", action="store_true")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--approve", action="store_true")
     mode.add_argument("--install-to", dest="install_to")
-    mode.add_argument("--reaudit", nargs="?", const="", default=None,
-                      metavar="DIR")
+    mode.add_argument("--reaudit", nargs="?", const="\x00default",
+                      default=None, metavar="DIR")
     ap.add_argument("--ack", dest="ack_reason")
     ap.add_argument("--provenance", dest="provenance_arg")
     ns = ap.parse_args()
     fast, approve = ns.fast, ns.approve
     ack_reason, install_to, provenance_arg = \
         ns.ack_reason, ns.install_to, ns.provenance_arg
+    for flag, val in (("--ack", ack_reason), ("--install-to", install_to),
+                      ("--provenance", provenance_arg)):
+        if val is not None and not str(val).strip():
+            ap.error(f"{flag} 不可為空值")
     if ns.reaudit is not None:
+        if ns.reaudit == "":
+            ap.error("--reaudit 不可為空值")
         if ns.source or fast or ack_reason or provenance_arg:
             ap.error("--reaudit 不可與來源/--fast/--ack/--provenance 併用")
-        if ns.reaudit:
+        if ns.reaudit != "\x00default":
             root = Path(ns.reaudit).expanduser().resolve()
         elif os.environ.get("SKILL_AUDIT_INSTALLED_DIR"):
             root = Path(os.environ["SKILL_AUDIT_INSTALLED_DIR"]).expanduser()
@@ -2775,8 +3684,13 @@ def main() -> int:
         else:
             root = Path.cwd()
         return reaudit(root)
-    if not ns.source:
+    if not ns.source or not ns.source.strip():
         ap.error("缺少來源（GitHub URL 或本地路徑）")
+    if provenance_arg and provenance_arg != "unknown" and not re.fullmatch(
+            r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", provenance_arg):
+        print(f"🔴 紅燈：provenance 格式錯誤（{provenance_arg}），"
+              f"須為 owner/repo 或 unknown，停手。")
+        return 20
     args = [ns.source]
     source = args[0]
     findings: list[Finding] = []
@@ -2813,6 +3727,15 @@ def main() -> int:
             return 20
         identity = f"local:{skill_dir}"
 
+    if install_to:
+        dest_resolved = Path(install_to).expanduser().resolve()
+        src_resolved = skill_dir.resolve()
+        if dest_resolved == src_resolved or \
+                src_resolved in dest_resolved.parents:
+            findings.append(Finding(
+                "紅", "安裝目標",
+                f"安裝目標 {dest_resolved} 位於來源目錄 {src_resolved} "
+                f"之內，拒絕落地（避免自我覆寫/遞迴）", integrity=True))
     reg_early = registry_path()
     files, collect_findings, collect_notes, entries = collect_all(
         skill_dir, gate_files=(reg_early, reaudit_cache_path(reg_early)))
@@ -2886,8 +3809,6 @@ def main() -> int:
     else:
         gh_counts = {}
         for rel, _p, data, exe, _i in files:
-            if Path(rel).suffix not in TEXT_SUFFIXES and not exe:
-                continue
             text = data.decode("utf-8", errors="replace")
             for m in re.finditer(
                     r"github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", text):
@@ -2921,6 +3842,17 @@ def main() -> int:
                    and r.get("hash") == digest
                    and validate_ack_reason(r.get("reason"))[0]]
     acked = bool(ack_records)
+    baseline_match = bool(baseline and baseline.get("hash") == digest)
+    hash_migrated = False
+    if baseline and not baseline_match and \
+            baseline.get("hash_version") in (None, 1) and \
+            baseline.get("hash") in (
+                content_hash(files, entries, version=1),
+                content_hash(files, entries, version=0)):
+        baseline_match = True
+        hash_migrated = True
+        notes.append("hash 格式遷移至 v2：v1 雙算一致，內容未變，"
+                     "不報漂移；核准/安裝時以 v2 推進基準")
     unchained = sum(1 for r in records if not r.get("_chained")
                     and r.get("type") in ("approved", "ack"))
     if unchained:
@@ -2937,7 +3869,7 @@ def main() -> int:
             findings.append(Finding("紅", "rotsquatting",
                                     "owner numeric id 與核准基準不同"
                                     "（repo 已轉讓），停手"))
-        if baseline.get("hash") != digest:
+        if not baseline_match:
             prev_caps = baseline.get("capabilities") or []
             new_caps = [c for c in caps if c not in prev_caps]
             dangerous = [c for c in new_caps if c in ("連外", "索取憑證")]
@@ -2980,38 +3912,42 @@ def main() -> int:
 
     reds = [f for f in findings if f.level == "紅"]
     yellows = [f for f in findings if f.level == "黃"]
-    baseline_match = bool(baseline and baseline.get("hash") == digest)
-    # ack 分級：先前 ack（同 hash、基準一致、理由合格）只清 ackable
-    # 命中；完整性黃永遠封頂黃。ack 本次呼叫不改變本次燈號（紅燈
-    # 兩段式：先 ack 建基準、下一跑才綠/可安裝）。
+    # ack 分級：先前 ack 只清其綁定的具體命中；完整性黃永遠封頂
+    # 黃。ack 本次呼叫不改變本次燈號；紅燈呼叫絕不落地、不推進
+    # 基準，下一跑 ack 清除後才可核准/安裝（兩段式）。
     ack_ok, ack_why = validate_ack_reason(ack_reason) if ack_reason \
         else (False, "")
     ack_invalid = bool(ack_reason) and not ack_ok
     def _prior_clears(f):
-        if not baseline_match or f.integrity:
+        if f.integrity:
             return False
         if any(ack_clears(r, f) for r in ack_records):
             return True
-        # 已核准黃同 gate_version+類型清單：不永黃（紅仍須 ack）
-        return (f.level == "黃" and baseline is not None
-                and baseline.get("gate_version") == VERSION
-                and isinstance(baseline.get("finding_types"), list)
-                and f.cat in baseline["finding_types"])
+        return baseline_match and baseline_clears(baseline, f)
     eff_reds = [f for f in reds if not _prior_clears(f)]
     eff_yellows = [f for f in yellows if not _prior_clears(f)]
     light = "紅" if eff_reds else ("黃" if eff_yellows else "綠")
-    cleared = (len(reds) - len(eff_reds)) + (len(yellows) - len(eff_yellows))
+    cleared_findings = [f for f in reds + yellows if _prior_clears(f)]
+    cleared = len(cleared_findings)
     integrity_yellows = [f for f in eff_yellows if f.integrity]
     sandbox_incomplete = any(f.cat == "沙箱" and f.integrity
                              for f in integrity_yellows)
     markers = []
     if cleared:
-        markers.append("已ack")
-        notes.append("命中項目已有 --ack 紀錄（同 hash、理由入 registry），"
-                     "不再重問；hash 一變 ack 失效")
+        markers.append("已ack（來源未驗證）")
+        notes.append("已ack清除命中（來源未驗證）："
+                     + "；".join(f"[{f.level}] {f.cat}：{f.desc}"
+                                 for f in cleared_findings))
+    if hash_migrated:
+        markers.append("hash 格式遷移")
+    sandbox_truncated = any(f.cat == "沙箱" and "截斷" in f.desc
+                            for f in integrity_yellows)
     if integrity_yellows and (acked or ack_ok) and light == "黃":
-        markers.append("黃已接受" + ("，未跑沙箱" if sandbox_incomplete
-                                     else "，審查不完整"))
+        markers.append("黃已接受" + (
+            "，沙箱量測截斷" if sandbox_truncated else
+            "，未跑沙箱" if sandbox_incomplete else "，審查不完整"))
+    elif sandbox_truncated:
+        markers.append("沙箱量測截斷")
     elif sandbox_incomplete:
         markers.append("未跑沙箱")
     if ack_invalid:
@@ -3038,37 +3974,65 @@ def main() -> int:
                 "repo_id": meta.get("repo_id"), "owner_id": meta.get("owner_id"),
                 "provenance": provenance, "audit_complete": audit_complete,
                 "finding_types": finding_types(findings),
-                "gate_version": VERSION}
+                "finding_keys": finding_keys(findings),
+                "hash_version": HASH_VERSION,
+                "gate_version": VERSION, "gate_hash": gate_hash()}
     append_registry(reg, {**base_rec, "type": "seen"})
 
     installed_note = None
-    # ack 記錄（去重+遮罩）：同 identity/hash/理由/類型/版本不重複入庫
+    appended_approved = []
+
+    def _append_approved(rec):
+        """approved 去重：同 identity/hash/gate_hash/命中鍵/燈號
+        已存在不重複入庫。"""
+        for r in trusted(records, "approved") + appended_approved:
+            if r.get("identity") == rec.get("identity") and \
+                    r.get("hash") == rec.get("hash") and \
+                    r.get("gate_hash") == rec.get("gate_hash") and \
+                    r.get("finding_keys") == rec.get("finding_keys") and \
+                    r.get("light") == rec.get("light"):
+                return False
+        append_registry(reg, rec)
+        appended_approved.append(rec)
+        return True
+
+    # ack 記錄（去重+遮罩）：同 identity/hash/理由/命中鍵不重複入庫
     ack_recorded = False
     if ack_ok and (reds or yellows):
         dup = any(r.get("reason") == masked_ack
                   and r.get("gate_version") == VERSION
-                  and r.get("finding_types") == base_rec["finding_types"]
+                  and r.get("gate_hash") == gate_hash()
+                  and r.get("finding_keys") == base_rec["finding_keys"]
                   for r in ack_records)
         if not dup:
             append_registry(reg, {**base_rec, "type": "ack",
                                   "reason": masked_ack})
             ack_recorded = True
-        installed_note = (f"已記錄 ack 理由：{masked_ack}（同 hash、"
-                          f"同命中類型不再重問）" if ack_recorded else
-                          "相同 ack 已存在，去重不重複記錄。")
-    needs_ack = light in ("紅", "黃") and not cleared
-    prior_ack_ok = bool(ack_records) and cleared > 0 or \
-        (baseline_match and acked and light == "黃"
-         and all(f.integrity for f in eff_yellows))
+        installed_note = (f"已記錄 ack 理由（來源未驗證）：{masked_ack}"
+                          f"（綁定具體命中，不再重問）" if ack_recorded
+                          else "相同 ack 已存在，去重不重複記錄。")
+    # partial-clear 封死：只要仍有未清除紅/黃就必須 ack；prior ack
+    # 只在未清為空或只剩完整性黃時放行安裝/核准。
+    needs_ack = bool(eff_reds or eff_yellows)
+    prior_ack_ok = not eff_reds and all(f.integrity for f in eff_yellows)
     if ack_invalid and (approve or install_to or ack_reason):
         installed_note = f"ack 理由拒絕（{ack_why}），不核准、不安裝。"
     elif scan_incomplete and (approve or install_to):
         installed_note = "掃描/下載不完整，拒絕建基準與安裝（先補齊審查）。"
-    elif install_to and needs_ack and not prior_ack_ok:
-        # 紅/黃同呼叫 ack 只建基準不落地（兩段式）；無 ack 拒裝
+    elif eff_reds and (approve or install_to or ack_ok):
+        # 紅燈絕不落地、不推進基準（partial ack 同理）；ack 只記錄，
+        # 下一跑未清為空才可核准/安裝。
         if ack_ok:
-            append_registry(reg, {**base_rec, "type": "approved",
-                                  "ack_reason": masked_ack})
+            installed_note = ("紅燈已記錄 ack（來源未驗證），本次不落地、"
+                              "不推進基準；下一跑確認後再核准/安裝。")
+        else:
+            installed_note = ("紅燈不核准、不安裝（仍有未清除紅命中；"
+                              "先 --ack 具體理由，下一跑再核准/安裝）。")
+    elif install_to and needs_ack and not prior_ack_ok:
+        # 黃燈同呼叫 ack 只建基準不落地（兩段式）；無 ack 拒裝
+        if ack_ok:
+            _append_approved({**base_rec, "type": "approved",
+                              "ack_reason": masked_ack})
             installed_note = (f"{light}燈已 ack 並建基準，本次不落地；"
                               f"下一跑確認後再 --install-to。")
         else:
@@ -3110,12 +4074,12 @@ def main() -> int:
             expected = content_hash(
                 files, [e for e in entries if e["kind"] != "excluded"])
             if landed_hash == expected:
-                append_registry(reg, {**base_rec, "type": "approved",
-                                      "ack_reason": masked_ack if ack_ok else None,
-                                      "installed_to": str(dest)})
+                _append_approved({**base_rec, "type": "approved",
+                                  "ack_reason": masked_ack if ack_ok else None,
+                                  "installed_to": str(dest)})
                 # 落地後以安裝路徑身分補記 approved（hash 以落地內容），
                 # reaudit 安裝目錄對得到基準
-                append_registry(reg, {
+                _append_approved({
                     **base_rec, "type": "approved",
                     "identity": f"local:{dest}", "hash": landed_hash,
                     "ack_reason": masked_ack if ack_ok else
@@ -3135,20 +4099,23 @@ def main() -> int:
                 light = "紅"
     elif approve:
         if needs_ack and not ack_ok and not prior_ack_ok:
-            installed_note = (f"{light}燈不核准（黃/紅燈核准需 --ack 具體理由，"
+            installed_note = (f"{light}燈不核准（黃燈核准需 --ack 具體理由，"
                               f"理由入 registry；完整性黃 ack 後仍封頂黃）。")
         else:
-            append_registry(reg, {**base_rec, "type": "approved",
-                                  "ack_reason": masked_ack if ack_ok else None})
-            installed_note = ("已記錄核准（人工覆寫，ack 理由入 registry），基準推進到本次 hash。"
-                              if light in ("紅", "黃") else
-                              "已記錄核准，基準推進到本次 hash。")
-    elif ack_ok and (reds or yellows) and not scan_incomplete:
-        # ack-alone 自動建基準（文件對齊）：下一跑同 hash/類型才清除
-        append_registry(reg, {**base_rec, "type": "approved",
-                              "ack_reason": masked_ack})
+            added = _append_approved(
+                {**base_rec, "type": "approved",
+                 "ack_reason": masked_ack if ack_ok else None})
+            installed_note = (
+                "已記錄核准（ack 來源未驗證，理由入 registry），"
+                "基準推進到本次 hash。" if added and light == "黃" else
+                "已記錄核准，基準推進到本次 hash。" if added else
+                "相同核准基準已存在，去重不重複記錄。")
+    elif ack_ok and eff_yellows and not scan_incomplete:
+        # ack-alone 黃燈建基準；紅燈 ack-alone 只記 ack（上方分支）
+        _append_approved({**base_rec, "type": "approved",
+                          "ack_reason": masked_ack})
         installed_note = ((installed_note + " ") if installed_note else "") + \
-            "ack 已自動建核准基準；下一跑確認（紅/黃兩段式，本次燈號不變）。"
+            "ack 已建核准基準；下一跑確認（兩段式，本次燈號不變）。"
 
     icon = {"綠": "🟢", "黃": "🟡", "紅": "🔴"}[light]
     action = {"綠": "可裝已審的這一份（--install-to 落地，勿重新下載 latest）",

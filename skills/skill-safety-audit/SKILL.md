@@ -12,7 +12,7 @@ pinned version and hash. The bundled scanner
 it never installs, executes, or edits the skills it scans, and it makes
 no network requests.
 
-## Automatic Gate (default path, v7)
+## Automatic Gate (default path, v8)
 
 The user only pastes a link. The agent runs the gate automatically and
 replies with one traffic-light line — no manual steps for the user:
@@ -20,7 +20,7 @@ replies with one traffic-light line — no manual steps for the user:
 ```bash
 python3 scripts/skill_check.py <GitHub URL or local path> [--fast]
 python3 scripts/skill_check.py <URL> --install-to <dir>   # land audited bytes
-python3 scripts/skill_check.py <URL> --ack "specific reason"  # ack alone: records ack + baseline, two-step
+python3 scripts/skill_check.py <URL> --ack "specific reason"  # ack alone: red records ack only (no baseline, no landing); next run clears
 python3 scripts/skill_check.py <path> --approve --ack "specific reason"  # baseline
 python3 scripts/skill_check.py <path> --provenance owner/repo  # or unknown
 python3 scripts/skill_check.py --reaudit [installed-dir]  # manual re-audit
@@ -192,6 +192,79 @@ attack test — each attack first failed on v5):
   `scripts/audit_skills.py` is a read-only inventory scanner that
   imports its patterns from the gate — **the gate is authoritative**
   for install decisions.
+
+What v8 adds (five-reviewer re-audit of v7 scored below 8.5 in every
+seat; every item below is a resident attack fixture — 118 tests):
+
+- **Partial ack buys nothing.** While any red/yellow finding remains
+  uncleared, install/approve still needs an ack; a prior ack only
+  releases the run when nothing is uncleared or only integrity
+  yellows remain. A red run never lands files and never advances
+  the baseline — `--ack` on red records the ack only, and the next
+  run (findings cleared by that ack) is what may approve/install.
+  Ack granularity binds level + category + description hash of the
+  specific finding, plus the gate program's own sha256 (not just
+  the version string): editing the gate invalidates old acks. An
+  ack recorded without a sandbox run cannot clear a bait-
+  exfiltration red. Acked-green output lists the cleared findings
+  and marks the ack source unverified (the CLI cannot tell human
+  from agent; it never claims a human override). Approved records
+  are deduped; ack reasons are whole-segment masked in every
+  credential format (AKIA/JWT/`password=`/`api_key:`/Bearer/
+  Chinese 密碼是/24-char tokens/short `sk-`) and numeric-filler
+  reasons are rejected.
+- **No unscanned green by extension.** Suffixes are case-normalized
+  (`.PY`, `.MD` scan); php/bash/zsh/cmd/lua/html/rst/dat text scans
+  as text; **every** non-text file caps at integrity yellow
+  regardless of suffix, with magic detection for wasm/tgz/pyz/bin/
+  Mach-O fat+64/renamed zip and friends. `SKILL.md` referencing an
+  unscanned file is red (plain media embeds stay yellow-capped).
+  "全掃" (fully scanned) prints only when the audit truly is
+  complete.
+- **Re-audit honesty.** The baseline-clearing branch binds the same
+  gate version + program hash + specific finding as ack (red never
+  clears on baseline existence alone); a legacy baseline missing
+  `audit_complete` counts incomplete, never complete-green; an
+  empty re-audit directory exits non-zero; skill counts and
+  system-level counts (cache poison, repo reconciliation) are
+  reported separately and skill counts never exceed the skill
+  count.
+- **Symlink/sandbox/hardlink.** A symlink to the registry/cache is
+  red and visible (never hidden by the gate-file exclusion), the
+  symlink target is judged by magic/content, excluded-subdir
+  symlinks get a verdict, the sandbox copy excludes gate files
+  (including hardlink-same-inode) and special files (FIFO in full
+  mode cannot hang the copy), hardlinks are detected, sandbox
+  stdout/strace truncation is a named integrity finding with a
+  distinct first-line marker, and sandbox writes are checked for
+  bait content and bait chunked across filenames.
+- **Hash migration.** Content hash is `hash_version=2` (domain-
+  separated, entry target/exe included) with v1 dual-compute
+  reconciliation: an unchanged skill whose v1 hash matches its
+  legacy baseline auto-migrates (marked 格式遷移, not drift;
+  original gate version/completeness preserved, trust not
+  upgraded). `--install-to` inside the source tree is refused and
+  cannot be acked away; `--provenance` format errors fail loudly.
+- **Detection.** Pipe wrappers (`curl|env bash`, `|/bin/sh`,
+  `|tee f|sh`, `|command sh`, `|exec sh`, `|$SHELL`), download-
+  then-run via redirect/`wget` default name/`env sh file`,
+  backtick/`. <(curl`/`eval "$(curl`, cross-line variables.
+  Python one-layer alias dataflow (object attributes, module
+  alias, globals/vars dicts, tuple/annotated/for/lambda/dict/
+  setattr/`__builtins__`/ctypes); JS `(eval)`, cross-line
+  `globalThis.eval`, `[eval][0]`, `eval.call`, comment-split
+  `eval/**/()`, `window[k]`, `constructor.constructor`,
+  `Reflect.apply`, Function/timer aliases, string `setInterval`,
+  `node:vm`, non-static `child_process`. Regex-exemption
+  indirection (alias/`.pattern.split`/`getattr(..., "pattern")`),
+  base64 credential paths, double-split paths, fake-prefix +
+  random-segment secrets, injection variants (the/your/above,
+  Chinese), newline-segmented base64, and ROT13 instructions
+  (at least yellow).
+- **Quality.** Registry nested-type validation (red message, never
+  a crash), `audit_skills.py` stat-capped reads (never full-reads
+  big files), argparse `allow_abbrev=False` with empty-value
+  rejection, and post-walk read failures as integrity yellow.
 
 What v7 adds (five-reviewer re-audit scored v6 at 7.0; every item
 below is a resident attack fixture — 85 tests):

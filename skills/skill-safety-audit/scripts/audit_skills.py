@@ -72,8 +72,26 @@ def parse_frontmatter(text: str) -> dict:
     return fields
 
 
+MAX_READ = 2 * 1024 * 1024
+
+
+def _read_capped(path: Path, cap: int = MAX_READ) -> bytes:
+    """先 stat st_size 再限量讀，不全讀大檔進記憶體。"""
+    try:
+        if path.stat().st_size > cap:
+            with path.open("rb") as fh:
+                return fh.read(cap)
+    except OSError:
+        return b""
+    try:
+        with path.open("rb") as fh:
+            return fh.read(cap)
+    except OSError:
+        return b""
+
+
 def audit_skill(skill_md: Path, root: Path) -> dict:
-    text = skill_md.read_text(encoding="utf-8", errors="replace")
+    text = _read_capped(skill_md).decode("utf-8", errors="replace")
     lines = text.splitlines()
     rel = skill_md.relative_to(root)
     skill_dir = skill_md.parent
@@ -107,13 +125,15 @@ def audit_skill(skill_md: Path, root: Path) -> dict:
         if "__pycache__" in fp.parts:
             continue
         try:
-            data = fp.read_bytes()
+            if fp.stat().st_size > MAX_READ:
+                continue
         except OSError:
             continue
-        if len(data) > 2 * 1024 * 1024:
+        data = _read_capped(fp)
+        if not _gate._is_text_data(data):
             continue
-        if fp.suffix in SCRIPT_SUFFIXES or data[:2] == b"#!" or fp.suffix in {
-                ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ""}:
+        if fp.suffix.lower() in SCRIPT_SUFFIXES or data[:2] == b"#!" \
+                or fp.suffix.lower() in _gate.TEXT_SUFFIXES:
             scan_targets.append((str(fp.relative_to(skill_dir)),
                                  _normalize(data.decode("utf-8", errors="replace"))))
     for rel_name, ftext in scan_targets:
@@ -147,12 +167,21 @@ def audit_skill(skill_md: Path, root: Path) -> dict:
     if not VERSION_RE.search(text):
         findings.append(("低", "版本資訊", "全文無版本號/commit/hash，無法鎖版本"))
 
+    def _is_script(p: Path) -> bool:
+        if p.suffix.lower() in SCRIPT_SUFFIXES:
+            return True
+        try:
+            if p.stat().st_size > MAX_READ:
+                return False
+            with p.open("rb") as fh:
+                return fh.read(2) == b"#!"
+        except OSError:
+            return False
+
     scripts = sorted(
         str(p.relative_to(skill_dir))
         for p in skill_dir.rglob("*")
-        if p.is_file() and not p.is_symlink() and (
-            p.suffix in SCRIPT_SUFFIXES
-            or p.read_bytes()[:2] == b"#!")
+        if p.is_file() and not p.is_symlink() and _is_script(p)
     )
     if scripts:
         findings.append(("低", "附帶腳本",
@@ -211,7 +240,8 @@ def render(results: list, root: Path, max_links: int) -> str:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="技能安全掃描（唯讀）")
+    ap = argparse.ArgumentParser(description="技能安全掃描（唯讀）",
+                                 allow_abbrev=False)
     ap.add_argument("root", help="要掃的目錄（遞迴找 SKILL.md）")
     ap.add_argument("--output", help="報告寫到此檔（不給就印到 stdout）")
     ap.add_argument("--max-links", type=int, default=10,
