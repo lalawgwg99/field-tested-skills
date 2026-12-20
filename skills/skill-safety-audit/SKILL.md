@@ -194,7 +194,7 @@ attack test — each attack first failed on v5):
   for install decisions.
 
 What v7 adds (five-reviewer re-audit scored v6 at 7.0; every item
-below is a resident attack fixture — 84 tests):
+below is a resident attack fixture — 85 tests):
 
 - **Unscanned content cannot be referenced in.** A symlink pointing
   into an excluded dir, at an oversize file, or at a binary

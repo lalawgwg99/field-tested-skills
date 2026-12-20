@@ -1089,5 +1089,17 @@ class TestV7Download(GateCase):
                             for f in findings), findings)
 
 
+
+class TestV7SandboxSkipsTests(unittest.TestCase):
+    def test_test_files_not_trial_run(self):
+        gate = load_gate()
+        files = [("tests/test_x.py", Path("tests/test_x.py"), b"print(1)",
+                  True, "python3"),
+                 ("SKILL.md", Path("SKILL.md"), b"x", False, None)]
+        notes, findings, summary = gate.sandbox_trial(Path("."), files, False)
+        self.assertEqual(summary["scripts_run"], 0)
+        self.assertEqual([f for f in findings if f.integrity], [])
+
+
 if __name__ == "__main__":
     unittest.main()

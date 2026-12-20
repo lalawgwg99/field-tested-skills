@@ -2283,7 +2283,11 @@ def sandbox_trial(skill_dir: Path, files, fast: bool):
     notes, findings = [], []
     summary = {"scripts_run": 0, "isolation": None, "network_attempts": 0,
                "bait_touched": False, "writes": [], "subprocesses": []}
-    scripts = [(rel, interp) for rel, _p, _d, exe, interp in files if exe]
+    # 測試檔不沙箱試跑（仍全掃）：跑測試套件不是技能行為，且會逾時
+    scripts = [(rel, interp) for rel, _p, _d, exe, interp in files if exe
+               and not rel.startswith("tests/")
+               and not Path(rel).name.startswith("test_")
+               and not Path(rel).name.endswith("_test.py")]
     if not scripts:
         notes.append("無可執行腳本，維持文字掃描（未試跑）")
         return notes, findings, summary
