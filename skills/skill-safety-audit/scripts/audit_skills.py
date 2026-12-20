@@ -29,7 +29,13 @@ CREDENTIAL_RE = re.compile(
 )
 # 真的像秘密值的樣子（長隨機字串接在 key/token 後），與單純提到字眼分開
 SECRET_VALUE_RE = re.compile(
-    r"(api[_-]?key|token|secret|password)\s*[:=]\s*['\"]?[A-Za-z0-9_\-]{16,}",
+    r"(\bghp_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|"
+    r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_\-]{20,}|\bAKIA[0-9A-Z]{16}\b|"
+    r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{5,}|"
+    r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|"
+    r"['\"]?(?:api[_-]?key|token|secret|password)['\"]?\s*[:=]\s*"
+    r"['\"][A-Za-z0-9_\-/+]{16,}['\"]|"
+    r"(?:api[_-]?key|token|secret|password)\s*[:=]\s*[A-Za-z0-9_\-]{16,})",
     re.IGNORECASE,
 )
 AUTO_EXEC_PATTERNS = [
@@ -58,6 +64,16 @@ VERSION_RE = re.compile(
     re.IGNORECASE,
 )
 SCRIPT_SUFFIXES = {".py", ".sh", ".js", ".mjs", ".ts", ".rb", ".pl", ".ps1", ".bat"}
+
+import unicodedata as _ud
+_ZERO_WIDTH = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff"), None)
+
+
+def _normalize(text: str) -> str:
+    text = _ud.normalize("NFKC", text).translate(_ZERO_WIDTH)
+    text = re.sub(r"\\\n\s*", " ", text)
+    return re.sub(r"\|\s*\n\s*", "| ", text)
+
 
 
 def redact(line: str) -> str:
@@ -95,34 +111,52 @@ def audit_skill(skill_md: Path, root: Path) -> dict:
     findings = []  # (等級, 類別, 說明)
 
     if not fm:
-        findings.append(("中", "frontmatter", "缺 frontmatter（無 --- 區塊）"))
+        findings.append(("低", "frontmatter", "缺 frontmatter（無 --- 區塊）"))
     else:
         if not fm.get("name"):
-            findings.append(("中", "frontmatter", "frontmatter 缺 name"))
+            findings.append(("低", "frontmatter", "frontmatter 缺 name"))
         elif fm["name"] != skill_dir.name:
             findings.append(("低", "frontmatter",
                              f"name（{fm['name']}）與資料夾名（{skill_dir.name}）不一致"))
         if not fm.get("description"):
-            findings.append(("中", "frontmatter", "frontmatter 缺 description"))
+            findings.append(("低", "frontmatter", "frontmatter 缺 description"))
 
     urls = URL_RE.findall(text)
     domains = Counter(urlparse(u).netloc for u in urls)
     if len(domains) >= 8:
-        findings.append(("中", "外部連結",
+        findings.append(("低", "外部連結",
                          f"外連網域 {len(domains)} 個（≥8），逐一確認與技能用途相關"))
 
     cred_lines, secret_lines, exec_hits, dep_lines = [], [], [], []
-    for i, line in enumerate(lines, 1):
-        if SECRET_VALUE_RE.search(line):
-            secret_lines.append(i)
-        elif CREDENTIAL_RE.search(line):
-            cred_lines.append(i)
-        for pat, label in AUTO_EXEC_PATTERNS:
-            if re.search(pat, line, re.IGNORECASE):
-                exec_hits.append((i, label, redact(line)))
-                break
-        if DEPRECATED_RE.search(line):
-            dep_lines.append(i)
+    # 全檔掃描：SKILL.md 之外含腳本內容、無副檔名 shebang 檔（不跟隨 symlink）
+    scan_targets = [(skill_md.name, _normalize(text))]
+    for fp in sorted(skill_dir.rglob("*")):
+        if fp == skill_md or fp.is_symlink() or not fp.is_file():
+            continue
+        if "__pycache__" in fp.parts:
+            continue
+        try:
+            data = fp.read_bytes()
+        except OSError:
+            continue
+        if len(data) > 2 * 1024 * 1024:
+            continue
+        if fp.suffix in SCRIPT_SUFFIXES or data[:2] == b"#!" or fp.suffix in {
+                ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ""}:
+            scan_targets.append((str(fp.relative_to(skill_dir)),
+                                 _normalize(data.decode("utf-8", errors="replace"))))
+    for rel_name, ftext in scan_targets:
+      for i, line in enumerate(ftext.splitlines(), 1):
+          if SECRET_VALUE_RE.search(line):
+              secret_lines.append(i)
+          elif CREDENTIAL_RE.search(line):
+              cred_lines.append(i)
+          for pat, label in AUTO_EXEC_PATTERNS:
+              if re.search(pat, line, re.IGNORECASE):
+                  exec_hits.append((f"{rel_name}:{i}", label, redact(line)))
+                  break
+          if DEPRECATED_RE.search(line):
+              dep_lines.append(i)
 
     if secret_lines:
         findings.append(("高", "疑似憑證值",
@@ -134,9 +168,9 @@ def audit_skill(skill_md: Path, root: Path) -> dict:
                          f"（共 {len(cred_lines)} 行）；安全警告文常見，屬誤報高風險區，需人工判讀"))
     for i, label, snippet in exec_hits:
         level = "高" if "shell" in label or "忽略" in label else "中"
-        findings.append((level, "自動安裝/執行", f"第 {i} 行 {label}：`{snippet}`"))
+        findings.append((level, "自動安裝/執行", f"{i} {label}：`{snippet}`"))
     if dep_lines:
-        findings.append(("中", "deprecated",
+        findings.append(("低", "deprecated",
                          f"第 {dep_lines[:8]} 行出現 deprecated/棄用類字眼"
                          f"（共 {len(dep_lines)} 行）；確認是警告別人還是自身已棄用"))
     if not VERSION_RE.search(text):
@@ -145,10 +179,12 @@ def audit_skill(skill_md: Path, root: Path) -> dict:
     scripts = sorted(
         str(p.relative_to(skill_dir))
         for p in skill_dir.rglob("*")
-        if p.is_file() and p.suffix in SCRIPT_SUFFIXES
+        if p.is_file() and not p.is_symlink() and (
+            p.suffix in SCRIPT_SUFFIXES
+            or p.read_bytes()[:2] == b"#!")
     )
     if scripts:
-        findings.append(("中", "附帶腳本",
+        findings.append(("低", "附帶腳本",
                          f"附 {len(scripts)} 支可執行腳本，安裝前逐支讀過："
                          + "、".join(scripts[:10])
                          + ("…" if len(scripts) > 10 else "")))
@@ -227,7 +263,8 @@ def main() -> int:
         print(f"已掃 {len(results)} 支，報告寫入 {args.output}")
     else:
         print(report)
-    return 0
+    worst = max((r["worst"] for r in results), default=0)
+    return {3: 20, 2: 10}.get(worst, 0)
 
 
 if __name__ == "__main__":

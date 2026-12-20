@@ -32,7 +32,7 @@ https://raw.githubusercontent.com/lalawgwg99/field-tested-skills/main/skills/git
 | [`solo-qa-gate`](skills/solo-qa-gate/SKILL.md) | **QA。** 上線前閘門：build 雜湊驗證、HTTP 200≠已部署、Silent No-Op 編輯、逐筆比對不抽查、390px＋iOS Safari 檢查 |
 | [`paper-ui-minimal`](skills/paper-ui-minimal/SKILL.md) | **UI。** 去 AI 味：最多 3 色、框只准輸入框／彈窗／表格、390px 一層 16px 邊距、觸控 ≥44px、重點數字 ≥40px 一頁一焦點 |
 | [`visual-pipeline`](skills/visual-pipeline/SKILL.md) | **Visual。** 圖片／影片產線：模型不畫字、價格、型號——兩段式海報實字排版、重抽上限 3 次自檢、FFmpeg 組裝＋量測 QA |
-| [`skill-safety-audit`](skills/skill-safety-audit/SKILL.md) | **Safety。** 安裝前審技能：來源分級、死連結停手、禁止自動替代、版本＋hash 鎖定、安裝前 diff、自動燈號閘門（`skill_check.py`：貼連結自動審，綠裝、黃講風險、紅停手；附腳本預設斷網沙箱試跑＋假誘餌金鑰，更新新增能力自動升級燈號）＋唯讀掃描腳本（純標準庫） |
+| [`skill-safety-audit`](skills/skill-safety-audit/SKILL.md) | **Safety。** 安裝前審技能：來源分級、死連結停手、禁止自動替代、版本＋hash 鎖定、安裝前 diff、自動燈號閘門 v3（`skill_check.py`：貼連結自動審；綠＝未命中已知 pattern 且審查完整、裝 commit pin 的已審副本，黃講風險、紅停手；fail-closed、seen≠approved registry、bwrap 沙箱試跑＋隨機假誘餌金鑰，更新新增能力自動升級燈號）＋唯讀掃描腳本（純標準庫） |
 
 觸發範例——直接這樣說：
 
