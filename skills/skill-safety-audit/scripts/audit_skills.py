@@ -12,7 +12,10 @@ token/secret 來警告，報告會把這類誤報風險寫明。
 """
 
 import argparse
+import os
 import re
+import stat
+import time
 import sys
 from collections import Counter
 from datetime import datetime
@@ -73,6 +76,9 @@ def parse_frontmatter(text: str) -> dict:
 
 
 MAX_READ = 2 * 1024 * 1024
+MAX_TOTAL_FILES = 2000
+MAX_TOTAL_BYTES = 50 * 1024 * 1024
+MAX_SECONDS = 120
 
 
 def _read_capped(path: Path, cap: int = MAX_READ) -> bytes:
@@ -91,13 +97,21 @@ def _read_capped(path: Path, cap: int = MAX_READ) -> bytes:
 
 
 def audit_skill(skill_md: Path, root: Path) -> dict:
+    started = time.monotonic()
+    findings = []  # (等級, 類別, 說明)
+    try:
+        skill_size = skill_md.stat().st_size
+    except OSError:
+        skill_size = 0
+    if skill_size > MAX_READ:
+        findings.append(("中", "未掃內容",
+                         f"SKILL.md 超過 {MAX_READ // 1024 // 1024}MB，"
+                         f"已截斷掃描，未掃部分不假乾淨"))
     text = _read_capped(skill_md).decode("utf-8", errors="replace")
     lines = text.splitlines()
     rel = skill_md.relative_to(root)
     skill_dir = skill_md.parent
     fm = parse_frontmatter(text)
-
-    findings = []  # (等級, 類別, 說明)
 
     if not fm:
         findings.append(("低", "frontmatter", "缺 frontmatter（無 --- 區塊）"))
@@ -117,25 +131,78 @@ def audit_skill(skill_md: Path, root: Path) -> dict:
                          f"外連網域 {len(domains)} 個（≥8），逐一確認與技能用途相關"))
 
     cred_lines, secret_lines, exec_hits, dep_lines = [], [], [], []
-    # 全檔掃描：SKILL.md 之外含腳本內容、無副檔名 shebang 檔（不跟隨 symlink）
+    # 全檔掃描：未知副檔名/oversize/截斷/特殊檔一律未掃 finding，
+    # 不假乾淨；FIFO 不開啟不掛；總量/檔數/時間上限。
     scan_targets = [(skill_md.name, _normalize(text))]
-    for fp in sorted(skill_dir.rglob("*")):
-        if fp == skill_md or fp.is_symlink() or not fp.is_file():
+    unscanned = []
+    total_files = 0
+    total_bytes = 0
+    capped = False
+    all_paths = []
+    for dirpath, dirnames, filenames in os.walk(skill_dir,
+                                                followlinks=False):
+        dirnames.sort()
+        for d in list(dirnames):
+            dp = Path(dirpath) / d
+            if dp.is_symlink():
+                unscanned.append(str(dp.relative_to(skill_dir))
+                                 + "（symlink 未跟隨）")
+                dirnames.remove(d)
+        for name in sorted(filenames):
+            all_paths.append(Path(dirpath) / name)
+    for fp in all_paths:
+        if fp == skill_md:
             continue
+        rel_fp = str(fp.relative_to(skill_dir))
         if "__pycache__" in fp.parts:
+            unscanned.append(rel_fp + "（排除目錄未掃）")
+            continue
+        total_files += 1
+        if total_files > MAX_TOTAL_FILES or \
+                total_bytes > MAX_TOTAL_BYTES or \
+                time.monotonic() - started > MAX_SECONDS:
+            if not capped:
+                capped = True
+                findings.append(
+                    ("中", "未掃內容",
+                     "檔案總量/檔數/時間超過上限，後續未掃，"
+                     "審查不完整不假乾淨"))
+            unscanned.append(rel_fp)
             continue
         try:
-            if fp.stat().st_size > MAX_READ:
-                continue
+            st = fp.lstat()
         except OSError:
+            unscanned.append(rel_fp + "（讀取失敗）")
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            unscanned.append(rel_fp + "（symlink 未跟隨）")
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            unscanned.append(rel_fp + "（特殊檔案 FIFO/裝置，未開啟）")
+            continue
+        total_bytes += st.st_size
+        if st.st_size > MAX_READ:
+            unscanned.append(
+                rel_fp + f"（oversize {st.st_size} bytes，未掃/截斷）")
             continue
         data = _read_capped(fp)
         if not _gate._is_text_data(data):
+            unscanned.append(rel_fp + "（非文字/二進位，未掃）")
             continue
         if fp.suffix.lower() in SCRIPT_SUFFIXES or data[:2] == b"#!" \
                 or fp.suffix.lower() in _gate.TEXT_SUFFIXES:
-            scan_targets.append((str(fp.relative_to(skill_dir)),
+            scan_targets.append((rel_fp,
                                  _normalize(data.decode("utf-8", errors="replace"))))
+        else:
+            unscanned.append(rel_fp + "（未知副檔名，未掃）")
+            scan_targets.append((rel_fp,
+                                 _normalize(data.decode("utf-8", errors="replace"))))
+    if unscanned:
+        findings.append(
+            ("中", "未掃內容",
+             f"{len(unscanned)} 個項目未掃（不假乾淨）："
+             + "、".join(unscanned[:10])
+             + ("…" if len(unscanned) > 10 else "")))
     for rel_name, ftext in scan_targets:
       for i, line in enumerate(ftext.splitlines(), 1):
           if SECRET_VALUE_RE.search(line):
@@ -168,10 +235,16 @@ def audit_skill(skill_md: Path, root: Path) -> dict:
         findings.append(("低", "版本資訊", "全文無版本號/commit/hash，無法鎖版本"))
 
     def _is_script(p: Path) -> bool:
+        try:
+            st = p.lstat()
+        except OSError:
+            return False
+        if not stat.S_ISREG(st.st_mode):
+            return False
         if p.suffix.lower() in SCRIPT_SUFFIXES:
             return True
         try:
-            if p.stat().st_size > MAX_READ:
+            if st.st_size > MAX_READ:
                 return False
             with p.open("rb") as fh:
                 return fh.read(2) == b"#!"
@@ -180,8 +253,8 @@ def audit_skill(skill_md: Path, root: Path) -> dict:
 
     scripts = sorted(
         str(p.relative_to(skill_dir))
-        for p in skill_dir.rglob("*")
-        if p.is_file() and not p.is_symlink() and _is_script(p)
+        for p in all_paths
+        if not p.is_symlink() and _is_script(p)
     )
     if scripts:
         findings.append(("低", "附帶腳本",

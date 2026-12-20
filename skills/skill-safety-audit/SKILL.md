@@ -12,7 +12,7 @@ pinned version and hash. The bundled scanner
 it never installs, executes, or edits the skills it scans, and it makes
 no network requests.
 
-## Automatic Gate (default path, v8)
+## Automatic Gate (default path, v9)
 
 The user only pastes a link. The agent runs the gate automatically and
 replies with one traffic-light line — no manual steps for the user:
@@ -192,6 +192,66 @@ attack test — each attack first failed on v5):
   `scripts/audit_skills.py` is a read-only inventory scanner that
   imports its patterns from the gate — **the gate is authoritative**
   for install decisions.
+
+What v9 adds (five-reviewer re-audit of v8 scored below 8.5 in every
+seat — safety 6.5 / detection 7.5 / supply chain 8.0 / UX 7.9 /
+quality 8.1; every item below is a resident attack fixture, first
+red on v8, now green — 151 tests):
+
+- **Integrity yellow needs a covering ack.** Without an ack whose
+  finding keys cover each integrity finding, `--install-to` does not
+  land and `--approve` does not advance the baseline. Landing goes
+  through a staging directory: reconcile the staged hash, re-check
+  the source hash (TOCTOU) and the destination, then rename; any
+  failure cleans staging and leaves no partial destination.
+- **Bait reassembly.** Sandbox bait detection normalizes separator-
+  joined, reversed, and ROT13 bait, aggregates chunks across file
+  contents, filenames, and socket `sendto` payloads, stream-checks
+  writes over 2MB, and never prints reassemblable filename chunks.
+  Test files referenced from `SKILL.md` are trial-run (or cap at
+  integrity yellow). The sandbox copy exclusion matches collect
+  (gate files by path/inode, not by name; outward/loop symlinks
+  excluded), excluded-dir hardlinks to the gate are red, symlink
+  loops are isolated per link, media magic (PNG/JPG/GIF/PDF) is not
+  executable (embed = integrity yellow cap, not red), scripts
+  referencing unscanned binaries are red, and
+  pickle/marshal/dill `loads` is red.
+- **Unknown means raise the light.** Pipe wrappers
+  (busybox/timeout/nice/setsid/stdbuf/`env --ignore-environment`/
+  `command -p`/`exec -a`/absolute paths/comment-newlines) and any
+  download pipe target outside the safe list are red;
+  download-then-run covers absolute-path redirects, tee-then-run,
+  combined flags (`-fsSLO`), `printf|sh`, herestrings, and aria2c.
+  Injection detection normalizes whitespace/tabs/newlines/
+  punctuation/spelled-out letters and Chinese/English synonyms.
+  Python: class-attribute/`__dict__`/`pop`/walrus/conditional/
+  operator/Thread/getattr-call/iter/asyncio/runpy-download/code
+  aliases. JS: globalThis destructuring, Reflect with folded keys
+  and aliases, multi-layer alias, bind, conditional, `new Function`
+  red, single-layer constructor, unicode-escape identifiers.
+  Regex-exemption indirection (function return/list/class
+  attribute/getattr/copy/parameter), fake-secret whole-value
+  entropy (segmented random does not exempt), and
+  base64url/base32/reversed/URL-encoded/HTML-entity payloads at
+  least yellow.
+- **Supply chain.** `--provenance owner/repo` is verified only when
+  the downloaded subtree content hash matches the local skill;
+  otherwise it is recorded unknown with an integrity yellow.
+  Ambiguous branch/path candidates raise yellow/red and the first
+  line prints the chosen ref. The re-audit cache is bound to the
+  registry identity, so a different registry sharing the directory
+  does not false-report cache poisoning.
+- **UX/quality.** Masking covers Authorization Basic, pwd/
+  passphrase/private_key/credential/cookie/session_id, `api key`
+  with a space, glpat, short Bearer, and multi-word passwords. The
+  first-line action reflects the landing state (landed / not landed
+  / baseline advanced / ack recorded). Re-audit lists each cleared
+  finding. `audit_skills.py` reports unknown-extension/oversize/
+  truncated/FIFO items as unscanned findings (never fake-clean)
+  with total file/byte/time caps. Sandbox non-zero exit
+  (syntax/import failure) is integrity yellow; connect-only network
+  attempts are yellow. Registry appends validate types (including
+  non-string chain) before writing — red error, never a crash.
 
 What v8 adds (five-reviewer re-audit of v7 scored below 8.5 in every
 seat; every item below is a resident attack fixture — 118 tests):
