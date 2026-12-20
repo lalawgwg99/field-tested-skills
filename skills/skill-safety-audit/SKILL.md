@@ -12,6 +12,30 @@ pinned version and hash. The bundled scanner
 it never installs, executes, or edits the skills it scans, and it makes
 no network requests.
 
+## Automatic Gate (default path)
+
+The user only pastes a link. The agent runs the gate automatically and
+replies with one traffic-light line — no manual steps for the user:
+
+```bash
+python3 scripts/skill_check.py <GitHub URL or local path>
+```
+
+- 🟢 Green: install it, say so in one line.
+- 🟡 Yellow: state the risks plainly first, then install only within
+  the stated limits (or ask, if the risk needs a decision).
+- 🔴 Red: stop, do not install, ask the human. Dead link or download
+  failure is red — never auto-substitute a lookalike.
+- The gate downloads to a quarantine temp dir (never installs or
+  executes the candidate), scans, prints findings plus a sha256
+  content hash, and appends source/hash/light/date to a registry
+  (`SKILL_AUDIT_REGISTRY` env var, else a local JSONL file).
+- On update, re-run the gate: if the hash differs from the registry,
+  warn and show the diff before updating. No silent auto-update.
+
+The manual Procedure below is what the gate automates the first pass
+of; yellow/red findings still get the human read it describes.
+
 ## When to Use
 
 - Before installing any third-party skill, especially one found through a
