@@ -1,6 +1,6 @@
 # field-tested-skills
 
-**Four battle-tested guardrail skills for solo builders shipping with AI — Push / QA / UI / Visual.**
+**Five battle-tested guardrail skills for solo builders shipping with AI — Push / QA / UI / Visual / Safety.**
 
 English | [繁體中文](README.zh-TW.md)
 
@@ -8,7 +8,7 @@ English | [繁體中文](README.zh-TW.md)
 
 *Same calculator page at 390px. Left: what AI generates by default — purple gradient, card grid, invented trust badges. Right: after [`paper-ui-minimal`](skills/paper-ui-minimal/SKILL.md) — one focal number, rows instead of cards, borders only where you type.*
 
-Every skill here passes one bar: **we use it ourselves, constantly, and it has solved real problems in production.** No theory compilations, no "best practices" rewrites. If a rule is here, breaking it cost us a lost commit, a fix that never reached production, or a poster with a wrong price. Skills that stop earning their keep get removed — this repo went from eight skills to four for exactly that reason.
+Every skill here passes one bar: **we use it ourselves, constantly, and it has solved real problems in production.** No theory compilations, no "best practices" rewrites. If a rule is here, breaking it cost us a lost commit, a fix that never reached production, or a poster with a wrong price. Skills that stop earning their keep get removed — this repo was trimmed from eight skills to four for exactly that reason — and a fifth was added only after it caught real findings scanning our own installed set.
 
 ## Install in 10 seconds
 
@@ -24,7 +24,7 @@ No Node, or using a chat-based agent? Paste a skill link into the conversation i
 https://raw.githubusercontent.com/lalawgwg99/field-tested-skills/main/skills/github-api-push/SKILL.md
 ```
 
-## The four skills
+## The five skills
 
 | Skill | What it does |
 |---|---|
@@ -32,6 +32,7 @@ https://raw.githubusercontent.com/lalawgwg99/field-tested-skills/main/skills/git
 | [`solo-qa-gate`](skills/solo-qa-gate/SKILL.md) | **QA.** Pre-ship gate: build-hash verification, HTTP 200 ≠ deployed, silent no-op edits, full-set comparison, 390px + iOS Safari checks |
 | [`paper-ui-minimal`](skills/paper-ui-minimal/SKILL.md) | **UI.** Remove the AI-template look: max 3 colors, borders only on inputs/modals/tables, one 16px margin at 390px, ≥44px touch targets, one focal number ≥40px |
 | [`visual-pipeline`](skills/visual-pipeline/SKILL.md) | **Visual.** Image/video pipeline: models never draw text, prices, or SKUs — two-stage posters with real typesetting, 3-retry self-check gate, FFmpeg assembly with measured QA |
+| [`skill-safety-audit`](skills/skill-safety-audit/SKILL.md) | **Safety.** Audit a skill before installing it: source tiers, dead-link stop, no silent substitution, version+hash pinning, pre-install diff, bundled read-only scanner (stdlib only, no network) |
 
 Trigger examples — just say things like:
 
@@ -39,6 +40,7 @@ Trigger examples — just say things like:
 - "Before you deploy, run the solo QA gate. Prove production serves the new build."
 - "This dashboard looks like every AI template. Remove the card grid and gradient."
 - "Make a poster for this product. Follow visual-pipeline — the model must not draw the price."
+- "Audit this skill before installing it. Pin the version and hash, and stop if the link is dead — no substitutes."
 
 ## Companion
 
@@ -52,6 +54,6 @@ Trigger examples — just say things like:
 
 ## Where this comes from
 
-These rules run daily across a portfolio of production sites. The design rules were paid for by real user complaints about boxed-in pages; the push skill by commits eaten by a `| tail` pipeline; the QA gate by a "verified" deploy that served the old version for a day. We keep using all four, and update them when production teaches us something new.
+These rules run daily across a portfolio of production sites. The design rules were paid for by real user complaints about boxed-in pages; the push skill by commits eaten by a `| tail` pipeline; the QA gate by a "verified" deploy that served the old version for a day. We keep using all five, and update them when production teaches us something new. The safety audit earned its place by scanning our own 50 installed skills: 1 high, 40 medium, 8 low, 1 clean — mostly missing version pins, plus real `npx …@latest` auto-exec instructions hiding in otherwise trusted skills.
 
 MIT licensed. Issues and PRs with reproduction steps welcome.
