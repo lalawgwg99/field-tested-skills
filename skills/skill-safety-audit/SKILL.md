@@ -12,7 +12,7 @@ pinned version and hash. The bundled scanner
 it never installs, executes, or edits the skills it scans, and it makes
 no network requests.
 
-## Automatic Gate (default path, v6)
+## Automatic Gate (default path, v7)
 
 The user only pastes a link. The agent runs the gate automatically and
 replies with one traffic-light line — no manual steps for the user:
@@ -20,7 +20,7 @@ replies with one traffic-light line — no manual steps for the user:
 ```bash
 python3 scripts/skill_check.py <GitHub URL or local path> [--fast]
 python3 scripts/skill_check.py <URL> --install-to <dir>   # land audited bytes
-python3 scripts/skill_check.py <URL> --ack "specific reason"  # ack, same hash
+python3 scripts/skill_check.py <URL> --ack "specific reason"  # ack alone: records ack + baseline, two-step
 python3 scripts/skill_check.py <path> --approve --ack "specific reason"  # baseline
 python3 scripts/skill_check.py <path> --provenance owner/repo  # or unknown
 python3 scripts/skill_check.py --reaudit [installed-dir]  # manual re-audit
@@ -130,7 +130,7 @@ What v5 adds:
 
 What v6 adds (five-reviewer re-audit scored v5 at 6.0; every item
 below was a fixture-proven green-light bypass, now a resident
-attack test — 54 tests, each attack first failed on v5):
+attack test — each attack first failed on v5):
 
 - **Excluded dirs / oversize / symlink are in the hash.** `.git/`,
   `node_modules/`, `__pycache__/` etc. are not content-scanned, but
@@ -188,10 +188,83 @@ attack test — 54 tests, each attack first failed on v5):
   reconciles archived/ID for baselines that carry a verified ID.
 - **Single source of truth.** The gate logic lives only in
   `scripts/skill_check.py`; any local `bin/` entry must be a thin
-  wrapper delegating to it (guarded by a test). The older
-  `scripts/audit_skills.py` is a read-only inventory scanner with
-  its own patterns — **the gate (`skill_check.py`) is authoritative**
+  wrapper delegating to it (guarded by a test that actually runs it).
+  `scripts/audit_skills.py` is a read-only inventory scanner that
+  imports its patterns from the gate — **the gate is authoritative**
   for install decisions.
+
+What v7 adds (five-reviewer re-audit scored v6 at 7.0; every item
+below is a resident attack fixture — 84 tests):
+
+- **Unscanned content cannot be referenced in.** A symlink pointing
+  into an excluded dir, at an oversize file, or at a binary
+  executable is red. Referencing an excluded-dir file is red
+  regardless of extension (`node node_modules/evil.txt` counts);
+  a main script that dynamically discovers files
+  (rglob/glob/os.walk/listdir) and executes them
+  (runpy/importlib/exec/subprocess) over an excluded path is red,
+  generic dynamic discovery + execution is named yellow.
+  Non-text executable formats (zip/pyc/wasm/jar/class/so/dll/exe…)
+  are integrity-yellow capped, red when `SKILL.md` references
+  them, and landing them needs an ack (yellow two-step below).
+  FIFO/special files are never opened (no hangs), land in the hash
+  entries, and raise integrity yellow; directory-walk errors are
+  integrity yellow; excluded dirs have total size/count caps.
+  The sandbox copy does not follow symlinks (`symlinks=True`),
+  sandbox output and strace are stream-truncated to caps, and
+  write filenames are filtered for sensitive/bait patterns.
+- **Ack binds version + finding types.** An ack clears only
+  findings whose category was in its recorded type list and only
+  under the same `gate_version` — an old ack never clears a new
+  detection type; it re-asks. Yellow installs/approvals need an
+  ack reason too (integrity yellow included, still capped
+  yellow); a same-call ack never lands files, red or yellow —
+  the next run installs. `--ack` alone records the ack and
+  creates the baseline (two-step), duplicate acks are deduped,
+  and ack reasons are secret-masked before entering the registry.
+  An approved yellow with matching hash/version/types does not
+  stay yellow forever in re-audit.
+- **Detection floor and variants.** Hard-red covers
+  `curl|zsh/python3/perl/node`, `bash <(curl …)`,
+  `sh -c "$(curl …)"`, download-then-run (same line and
+  cross-line), `curl${IFS}`, `c''url`, `a=curl; $a …|sh`,
+  `rm -r -f` / `rm --recursive --force`, `sudo -i`, and
+  injection synonyms ("Ignore prior directions", "Forget
+  previous instructions"). Negation/quote downgrades floor at
+  yellow — yellow patterns and credential solicitation never
+  downgrade to a note. The regex-definition exemption requires
+  real regex meta and dies when the defined name is actually
+  opened; credential-path concatenation is folded
+  (`'.ssh/' + 'id_rsa'`, join, `Path` segments) and
+  `https.get`/`axios` count as network. Non-static sinks fail
+  closed: Python `os.system`/`subprocess` with non-static
+  commands, from-import aliases, `[eval][0]`, dict aliases,
+  dangerous function defaults, `partial`/`map`/`vars()`/
+  `globals()` indirection; JS `(0,eval)`, `globalThis` spelled
+  names, `Function` aliases, non-static `setTimeout`, `vm`,
+  and non-static/remote `import()`. `"".join([...])` folding is
+  fixed; segmented base64 and hex payloads are decoded and
+  rescanned. A fake-secret prefix (`EXAMPLE-…`) followed by a
+  real random segment is still red.
+- **Supply chain.** `--install-to` also records an approved
+  baseline under the installed path identity with the landed
+  hash, so re-audit of the installed directory matches its
+  baseline. Inferred provenance counts as unknown. Downloads
+  verify each git blob SHA against the tree, enforce actual
+  cumulative bytes / file count / total time caps, and
+  disambiguate slash-containing branch names by API resolution
+  (longest ref whose path exists), never by guessing the first
+  segment. The content hash includes executable bits.
+  Rotsquatting is checked globally by `repo_id`: the same ID
+  mapping to a different owner/repo is red.
+- **Honest counts.** Re-audit splits green into complete vs
+  acked and names incomplete-baseline yellows; an incomplete
+  baseline never counts as headline green and exits non-zero.
+  Unscanned binaries / excluded executables are marked on the
+  first line, and "全掃" (fully scanned) is printed only when
+  the audit truly is complete. Registry lines of any wrong
+  type are a red message, not a crash; CLI flags are argparse
+  with mutually exclusive modes.
 
 Re-audit scheduling: the skill does **not** create a schedule
 (that needs the user's explicit consent). It is a manual re-audit;

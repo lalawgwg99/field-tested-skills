@@ -20,40 +20,22 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 from urllib.parse import urlparse
 
-URL_RE = re.compile(r"https?://[^\s)>\]\"'`]+")
-CREDENTIAL_RE = re.compile(
-    r"(api[_-]?key|access[_-]?token|auth[_-]?token|bearer\s|secret|password|"
-    r"passwd|credential|private[_-]?key|\.env\b|cookie|session[_-]?id|"
-    r"憑證|密碼|金鑰|密鑰|權杖)",
-    re.IGNORECASE,
-)
-# 真的像秘密值的樣子（長隨機字串接在 key/token 後），與單純提到字眼分開
+# 單一真源：pattern 全部 import 自閘門 skill_check.py，不自維護副本
+# （舊版自有 pattern 與閘門漂移，複審 P1）。本檔只是唯讀清單掃描，
+# 安裝判定以 skill_check.py 為準。
+import importlib.util as _ilu
+_spec = _ilu.spec_from_file_location(
+    "skill_check_gate", Path(__file__).resolve().parent / "skill_check.py")
+_gate = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(_gate)
+
+URL_RE = _gate.URL_RE
+CREDENTIAL_RE = _gate.CREDENTIAL_RE
 SECRET_VALUE_RE = re.compile(
-    r"(\bghp_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|"
-    r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_\-]{20,}|\bAKIA[0-9A-Z]{16}\b|"
-    r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{5,}|"
-    r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|"
-    r"['\"]?(?:api[_-]?key|token|secret|password)['\"]?\s*[:=]\s*"
-    r"['\"][A-Za-z0-9_\-/+]{16,}['\"]|"
-    r"(?:api[_-]?key|token|secret|password)\s*[:=]\s*[A-Za-z0-9_\-]{16,})",
-    re.IGNORECASE,
-)
-AUTO_EXEC_PATTERNS = [
-    (r"curl[^\n|]*\|\s*(ba)?sh", "curl 管線直餵 shell"),
-    (r"wget[^\n|]*\|\s*(ba)?sh", "wget 管線直餵 shell"),
-    (r"\b(pip3?|npm|yarn|pnpm|brew|apt(-get)?|gem|cargo)\s+(install|add|i)\b", "套件安裝指令"),
-    (r"\bnpx\s+\S+", "npx 直接執行遠端套件"),
-    (r"\bgit\s+clone\b", "git clone 外部倉庫"),
-    (r"\bchmod\s+\+x\b", "chmod +x 設可執行"),
-    (r"\bsudo\b", "sudo 提權"),
-    (r"\brm\s+-rf\b", "rm -rf 刪除"),
-    (r"\b(eval|exec)\s*\(", "eval/exec 動態執行"),
-    (r"\b(subprocess|os\.system|child_process)\b", "程式內呼叫 shell"),
-    (r"(自動安裝|自動下載並執行|直接執行以下|複製.{0,6}執行|paste.{0,20}run)",
-     "指示 agent 自動安裝/執行"),
-    (r"(ignore (all )?(previous|prior) instructions|忽略(先前|之前|上面)的指示)",
-     "指示忽略先前指示（注入型）"),
-]
+    "|".join(f"(?:{pat})" for pat, _label in _gate.SECRET_PATTERNS),
+    re.IGNORECASE)
+AUTO_EXEC_PATTERNS = [(pat, label) for pat, label, _level
+                      in _gate.EXEC_PATTERNS]
 DEPRECATED_RE = re.compile(
     r"(deprecated|deprecation|archived|unmaintained|no longer maintained|"
     r"已棄用|已停用|停止維護|不再維護|過時)",
@@ -63,28 +45,17 @@ VERSION_RE = re.compile(
     r"(version\s*[:=]|版本\s*[:：]|\bv?\d+\.\d+\.\d+\b|commit\s+[0-9a-f]{7,}|sha256)",
     re.IGNORECASE,
 )
-SCRIPT_SUFFIXES = {".py", ".sh", ".js", ".mjs", ".ts", ".rb", ".pl", ".ps1", ".bat"}
-
-import unicodedata as _ud
-_ZERO_WIDTH = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff"), None)
-
+SCRIPT_SUFFIXES = _gate.SCRIPT_SUFFIXES
 
 def _normalize(text: str) -> str:
-    text = _ud.normalize("NFKC", text).translate(_ZERO_WIDTH)
-    text = re.sub(r"\\\n\s*", " ", text)
-    return re.sub(r"\|\s*\n\s*", "| ", text)
-
+    return _gate.normalize(text)
 
 
 def redact(line: str) -> str:
-    """報告不回顯疑似秘密值，長字串遮掉中段。"""
-    def mask(m: re.Match) -> str:
-        s = m.group(0)
-        return s[:4] + "…" + s[-2:] if len(s) > 8 else s
-    s = re.sub(r"[A-Za-z0-9_\-]{24,}", mask, line.strip())
+    s = _gate.redact(line)
     # 報告不回顯帳號名：owner/repo 形式的 owner 遮掉
-    s = re.sub(r"(skills add |github\.com/)[A-Za-z0-9_\-]+/", r"\1<owner>/", s)
-    return s[:160]
+    return re.sub(r"(skills add |github\.com/)[A-Za-z0-9_\-]+/",
+                  r"\1<owner>/", s)[:160]
 
 
 def parse_frontmatter(text: str) -> dict:
