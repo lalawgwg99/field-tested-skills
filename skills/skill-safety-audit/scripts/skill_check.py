@@ -2839,7 +2839,7 @@ def main() -> int:
         notes.append("SKILL.md 出現 deprecated/棄用字眼（附註，確認是警告別人還是自身已棄用）")
     scripts = [rel for rel, _p, _d, exe, _i in files if exe]
     if scripts:
-        notes.append(f"附 {len(scripts)} 支可執行檔：{scripts[:10]}（已全檔掃描）")
+        notes.append(f"附 {len(scripts)} 支可執行檔：{scripts[:10]}（已掃描）")
     if domains:
         notes.append("外部網域全列：" + "、".join(
             f"{d}×{c}" for d, c in sorted(domains.items())))
