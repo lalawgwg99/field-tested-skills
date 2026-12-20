@@ -12,7 +12,7 @@ pinned version and hash. The bundled scanner
 it never installs, executes, or edits the skills it scans, and it makes
 no network requests.
 
-## Automatic Gate (default path, v3)
+## Automatic Gate (default path, v4)
 
 The user only pastes a link. The agent runs the gate automatically and
 replies with one traffic-light line — no manual steps for the user:
@@ -21,6 +21,7 @@ replies with one traffic-light line — no manual steps for the user:
 python3 scripts/skill_check.py <GitHub URL or local path> [--fast]
 python3 scripts/skill_check.py <URL> --install-to <dir>   # land audited bytes
 python3 scripts/skill_check.py <URL> --ack "reason"       # ack yellow, same hash
+python3 scripts/skill_check.py --reaudit [installed-dir]  # re-audit + reconcile
 ```
 
 One rule, everywhere: **green = no known pattern matched AND the audit
@@ -68,11 +69,41 @@ What v3 guarantees (each was an adversarial-review P0):
 - **Calibration.** Shipping scripts, the word "deprecated", or missing
   frontmatter are notes, not yellow. Yellow is reserved for decisions.
 
+What v4 adds:
+
+- **AST layer (Python).** `ast` parsing with constant folding catches
+  what text scanning misses: string-concat hidden commands fed to
+  `eval`/`exec`, `getattr` spelling out dangerous attributes,
+  base64-decode-then-execute, `subprocess shell=True` with a folded
+  dangerous command. JS gets pattern supplements only (`Function`,
+  `atob`+`eval`, split `ev`+`al`) — not a real JS AST, stated plainly.
+- **Re-audit (`--reaudit`).** Fast-scans every installed skill and
+  reconciles against the approved registry baseline: hash drift =
+  yellow, dangerous capability gain (network / credential solicitation)
+  = red, source repo archived = yellow, repo/owner numeric ID change
+  = red. No sandbox in re-audit. **Not scheduled by the skill itself**
+  — run it manually or wire your own scheduler; an unscheduled
+  re-audit catches nothing.
+- **Source reputation signals.** Owner account age, new-repo-with-many-
+  stars, star/fork ratio anomalies, stale `pushed_at`. These only ever
+  raise yellow and are labeled inference (推測) — a new account is not
+  proof of malice, and an old account is not proof of safety.
+- **Download trust boundary, regression-tested.** Redirect hops are
+  re-validated (https + host allowlist); GitHub API rate-limit (403/429)
+  fails closed red. Both paths have local fake-server tests; the
+  loopback test hook only activates with an explicit env flag and only
+  for loopback hosts.
+
 Honest limits: text scanning cannot see obfuscated or trigger-gated
-code; a sandbox trial that triggers nothing proves nothing
-("not triggered ≠ safe"); capability detection is pattern-based, so
-safety skills that *describe* attacks list capabilities they do not
-exercise — the diff against the approved baseline is the signal.
+code; AST folding only resolves simple constants, concatenation, and
+`chr()` joins — values built from runtime data, environment, or
+decryption stay invisible; a sandbox trial that triggers nothing
+proves nothing ("not triggered ≠ safe"); capability detection is
+pattern-based, so safety skills that *describe* attacks list
+capabilities they do not exercise — the diff against the approved
+baseline is the signal. Reputation signals are inference, yellow-only.
+Re-audit only reconciles skills that have an approved baseline;
+never-approved skills get a scan but no drift detection.
 Yellow/red findings still get the manual Procedure below.
 
 ## When to Use

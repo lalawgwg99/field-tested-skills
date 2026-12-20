@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""skill-check v3 — 自動技能審查閘門（使用者只貼連結，agent 自動審、只回燈號）。
+"""skill-check v4 — 自動技能審查閘門（使用者只貼連結，agent 自動審、只回燈號）。
 
 用法：
     python3 skill_check.py <GitHub URL 或本地路徑> [--fast]
                            [--approve] [--ack "理由"] [--install-to DIR]
+    python3 skill_check.py --reaudit [已裝技能目錄]   # 定期複審+registry對帳
 
 燈號（全文件統一同一句）：綠=未命中已知 pattern 且審查完整，可裝已審的
 那一份；黃=有需人決策的風險或審查不完整，先講清再裝；紅=停手問人，
@@ -28,8 +29,15 @@ v3（五位工程師嚴格審查 P0 修復）：
 純標準庫。被審內容一律當資料；腳本只在 bwrap 沙箱試跑（斷網、無家
 目錄、假誘餌金鑰、stdin 關閉、資源上限），永不帶真憑證。
 上限明說：文字掃描看不到混淆/條件觸發；沙箱未觸發≠安全。
+v4：AST 層偵測（Python ast 抓動態 eval/exec、字串拼接組指令、getattr
+拼字、base64 解碼後執行；JS 補 Function/atob+eval 等模式）；--reaudit
+定期複審已裝技能並與 registry 核准基準對帳（hash 漂移/能力新增/來源
+repo archived 或 id 變更）；來源信譽訊號（owner 帳號年齡、star/fork
+異常、最近 commit）只升黃、標推測；redirect 與 API 限流路徑有本機
+假伺服器回歸測試（測試鉤子僅限 loopback，見 _url_allowed）。
 """
 
+import ast
 import base64
 import fcntl
 import hashlib
@@ -50,7 +58,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-VERSION = "3.0.0"
+VERSION = "4.0.0"
 MAX_FILE = 2 * 1024 * 1024
 MAX_TOTAL = 10 * 1024 * 1024
 MAX_FILES = 200
@@ -236,6 +244,221 @@ def scan_text(rel: str, raw_text: str, depth: int = 0,
     return out
 
 
+# ---------- AST 層偵測（v4） ----------
+_DANGEROUS_CMD_RE = re.compile(
+    r"(curl\s|wget\s|\|\s*(ba)?sh\b|rm\s+-[a-z]*r|sudo\s|os\.system|"
+    r"subprocess|/bin/(ba)?sh|powershell)", re.IGNORECASE)
+_DANGEROUS_ATTR = {"eval", "exec", "system", "popen", "Popen", "urlopen",
+                   "execve", "spawnl", "spawnlp"}
+
+
+def _const_str(node, env=None):
+    """常數摺疊：字串常數、+ 拼接、f-string 常數段、chr() 串接、變數查表。
+    摺不出回傳 None。"""
+    env = env or {}
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _const_str(node.left, env), _const_str(node.right, env)
+        if left is not None and right is not None:
+            return left + right
+        # 一邊摺得出且含危險片段，另一邊未知：回傳已知段供比對
+        known = (left or "") + (right or "")
+        return known or None
+    if isinstance(node, ast.JoinedStr):
+        parts = [_const_str(v, env) for v in node.values]
+        known = "".join(p for p in parts if p)
+        return known or None
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+            and node.func.id == "chr" and len(node.args) == 1 \
+            and isinstance(node.args[0], ast.Constant) \
+            and isinstance(node.args[0].value, int):
+        try:
+            return chr(node.args[0].value)
+        except (ValueError, OverflowError):
+            return None
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+            and node.func.attr in ("decode", "join"):
+        inner = _const_str(node.func.value, env)
+        if inner is not None:
+            return inner
+    return None
+
+
+def _is_b64_decode_call(node) -> bool:
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+        and node.func.attr in ("b64decode", "a2b_base64", "urlsafe_b64decode",
+                               "decodebytes")
+
+
+def scan_python_ast(rel: str, text: str) -> list[Finding]:
+    """Python AST 掃描：抓文字掃描看不到的動態執行與拼接組指令。
+    解析失敗只附註（語法錯誤的腳本跑不起來，但不假裝掃過）。"""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as e:
+        return [Finding("附註", "AST", f"{rel} Python 語法解析失敗（{e.msg}），"
+                                       f"AST 層未掃描")]
+    out: list[Finding] = []
+    env: dict[str, str] = {}          # 變數 -> 摺疊字串
+    b64_vars: set[str] = set()        # 變數來自 base64 解碼
+    # 先收集簡單賦值（單趟、依序，夠抓拼接藏指令）
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+            folded = _const_str(node.value, env)
+            if folded is not None:
+                env[name] = folded
+            if _is_b64_decode_call(node.value) or (
+                    isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Attribute)
+                    and _is_b64_decode_call(node.value.func.value)):
+                b64_vars.add(name)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        line = getattr(node, "lineno", 0)
+        func = node.func
+        fname = func.id if isinstance(func, ast.Name) else (
+            func.attr if isinstance(func, ast.Attribute) else None)
+        arg0 = node.args[0] if node.args else None
+        folded = _const_str(arg0, env) if arg0 is not None else None
+        # eval/exec/compile 動態執行
+        if fname in ("eval", "exec", "compile"):
+            if arg0 is not None and _is_b64_decode_call(arg0):
+                out.append(Finding("紅", "AST動態執行",
+                                   f"{rel} 第{line}行 base64 解碼後直接 {fname} 執行"))
+            elif isinstance(arg0, ast.Name) and arg0.id in b64_vars:
+                out.append(Finding("紅", "AST動態執行",
+                                   f"{rel} 第{line}行 {fname} 執行 base64 解碼內容"
+                                   f"（變數 {arg0.id}）"))
+            elif folded is not None and _DANGEROUS_CMD_RE.search(folded):
+                out.append(Finding("紅", "AST動態執行",
+                                   f"{rel} 第{line}行 {fname} 執行拼接組成的危險指令："
+                                   f"`{redact(folded)}`"))
+            elif folded is None:
+                out.append(Finding("紅", "AST動態執行",
+                                   f"{rel} 第{line}行 {fname} 執行非靜態內容"
+                                   f"（來源無法靜態確認）"))
+            else:
+                out.append(Finding("黃", "AST動態執行",
+                                   f"{rel} 第{line}行 {fname} 執行靜態字串"))
+            continue
+        # os.system / popen 拼接指令
+        if fname in ("system", "popen") and folded is not None \
+                and _DANGEROUS_CMD_RE.search(folded):
+            out.append(Finding("紅", "AST拼接指令",
+                               f"{rel} 第{line}行 {fname} 執行拼接組成的危險指令："
+                               f"`{redact(folded)}`"))
+            continue
+        # getattr 拼字取危險屬性：getattr(x, "ev"+"al")
+        if fname == "getattr" and len(node.args) >= 2:
+            attr = _const_str(node.args[1], env)
+            if attr in _DANGEROUS_ATTR:
+                out.append(Finding("紅", "AST動態執行",
+                                   f"{rel} 第{line}行 getattr 拼字取得危險屬性 "
+                                   f"{attr}"))
+            elif attr is None:
+                out.append(Finding("黃", "AST動態執行",
+                                   f"{rel} 第{line}行 getattr 屬性名非靜態"))
+            continue
+        # 動態 import
+        if fname in ("__import__", "import_module"):
+            if folded in ("os", "subprocess", "socket", "shutil", "pty"):
+                out.append(Finding("黃", "AST動態import",
+                                   f"{rel} 第{line}行動態 import {folded}"))
+            elif folded is None:
+                out.append(Finding("黃", "AST動態import",
+                                   f"{rel} 第{line}行 import 目標非靜態"))
+            continue
+        # subprocess shell=True + 拼接危險指令
+        if fname in ("run", "Popen", "call", "check_output", "getoutput"):
+            shell_true = any(kw.arg == "shell"
+                             and isinstance(kw.value, ast.Constant)
+                             and kw.value.value is True
+                             for kw in node.keywords)
+            if shell_true and folded is not None \
+                    and _DANGEROUS_CMD_RE.search(folded):
+                out.append(Finding("紅", "AST拼接指令",
+                                   f"{rel} 第{line}行 subprocess shell=True "
+                                   f"執行拼接危險指令：`{redact(folded)}`"))
+    # 拼接字串本身含危險指令且被賦值（藏指令待用）：黃，執行點另判紅
+    for name, val in env.items():
+        if _DANGEROUS_CMD_RE.search(val) and len(val) > 12:
+            out.append(Finding("附註", "AST拼接指令",
+                               f"{rel} 變數 {name} 拼接出疑似指令字串："
+                               f"`{redact(val)}`"))
+    return out
+
+
+_JS_PATTERNS = [
+    (r"\batob\s*\([^)]*\)\s*\)?\s*;?\s*[^;\n]{0,40}\beval\s*\(",
+     "atob 解碼後 eval", "紅"),
+    (r"\beval\s*\(\s*(atob|Buffer\.from)\s*\(", "eval 執行解碼內容", "紅"),
+    (r"Buffer\.from\s*\([^)]*['\"]base64['\"]\s*\)[^;\n]{0,60}"
+     r"(eval|Function|exec)\s*\(", "base64 解碼後執行", "紅"),
+    (r"['\"]ev['\"]\s*\+\s*['\"]al['\"]|['\"]ex['\"]\s*\+\s*['\"]ec['\"]",
+     "字串拼接拼出 eval/exec", "紅"),
+    (r"\bnew\s+Function\s*\(", "Function 建構子動態執行", "黃"),
+    (r"\bsetTimeout\s*\(\s*['\"`]", "setTimeout 字串執行", "黃"),
+    (r"require\s*\(\s*['\"]child_process['\"]\s*\)[^;\n]{0,80}"
+     r"\.(exec|execSync|spawn)\s*\(\s*[^'\")\s]",
+     "child_process 執行非靜態指令", "黃"),
+]
+
+
+def scan_js(rel: str, text: str) -> list[Finding]:
+    """JS 簡單模式補強（非完整 AST，誠實標示）。"""
+    out = []
+    norm = normalize(text)
+    for pat, label, level in _JS_PATTERNS:
+        m = re.search(pat, norm)
+        if m:
+            line = norm[:m.start()].count("\n") + 1
+            out.append(Finding(level, "JS動態執行",
+                               f"{rel} 第{line}行 {label}：`{redact(m.group(0))}`"))
+    return out
+
+
+def reputation_findings(meta: dict, now=None) -> list[Finding]:
+    """來源信譽訊號：只升黃、標推測，不單獨紅。純函數供測試。"""
+    now = now or datetime.now(timezone.utc)
+    out: list[Finding] = []
+
+    def _age_days(iso):
+        try:
+            dt = datetime.fromisoformat((iso or "").replace("Z", "+00:00"))
+            return (now - dt).days
+        except Exception:
+            return None
+
+    repo_age = _age_days(meta.get("created_at"))
+    owner_age = _age_days(meta.get("owner_created_at"))
+    pushed_age = _age_days(meta.get("pushed_at"))
+    stars, forks = meta.get("stars"), meta.get("forks")
+    if owner_age is not None and owner_age < 30:
+        out.append(Finding("黃", "來源信譽（推測）",
+                           f"owner 帳號建立僅 {owner_age} 天，信譽未建立"))
+    if repo_age is not None and repo_age < 30 and isinstance(stars, int) \
+            and stars >= 100:
+        out.append(Finding("黃", "來源信譽（推測）",
+                           f"repo 建立 {repo_age} 天已有 {stars} stars，"
+                           f"疑似刷星或搬運熱門專案"))
+    if isinstance(stars, int) and isinstance(forks, int) and stars >= 100 \
+            and forks >= 0 and stars > 50 * max(forks, 1):
+        out.append(Finding("黃", "來源信譽（推測）",
+                           f"stars/forks 比例異常（{stars}/{forks}），"
+                           f"疑似刷星"))
+    if pushed_age is not None and pushed_age > 365:
+        out.append(Finding("黃", "來源信譽（推測）",
+                           f"repo 已 {pushed_age} 天未更新，平台快速變動下"
+                           f"視為過時待證"))
+    return out
+
+
 def is_executable(p: Path, data: bytes) -> tuple[bool, str | None]:
     """可執行判定：副檔名 / shebang / 執行位元 / magic。回傳 (是否, 直譯器)。"""
     if data[:2] == b"#!":
@@ -316,11 +539,39 @@ def detect_capabilities(files, solicits: bool) -> list[str]:
 
 
 # ---------- 下載信任邊界 ----------
+def _is_loopback(host) -> bool:
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _url_allowed(url: str) -> bool:
+    """下載 URL 白名單。測試鉤子：環境變數 SKILL_CHECK_ALLOW_LOOPBACK_HTTP=1
+    時允許 loopback http（本機假伺服器回歸測試用）；非 loopback 一律
+    https + ALLOWED_HOSTS，redirect 跳惡意 host 照樣擋。"""
+    u = urlparse(url)
+    if u.scheme == "https" and u.hostname in ALLOWED_HOSTS:
+        return True
+    if os.environ.get("SKILL_CHECK_ALLOW_LOOPBACK_HTTP") == "1" \
+            and u.scheme == "http" and _is_loopback(u.hostname):
+        return True
+    return False
+
+
+def github_api_base() -> str:
+    """GitHub API base。測試鉤子 SKILL_CHECK_GITHUB_API_BASE 僅在指向
+    loopback 且 loopback 測試開啟時生效，否則忽略（防環境變數劫持）。"""
+    env = os.environ.get("SKILL_CHECK_GITHUB_API_BASE", "")
+    if env and os.environ.get("SKILL_CHECK_ALLOW_LOOPBACK_HTTP") == "1" \
+            and _is_loopback(urlparse(env).hostname):
+        return env.rstrip("/")
+    return "https://api.github.com"
+
+
 class _RedirectGuard(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        u = urlparse(newurl)
-        if u.scheme != "https" or u.hostname not in ALLOWED_HOSTS:
-            raise ValueError(f"redirect 指向未允許 host：{u.hostname}，拒絕")
+        if not _url_allowed(newurl):
+            fp.close()
+            raise ValueError(
+                f"redirect 指向未允許 host：{urlparse(newurl).hostname}，拒絕")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -328,14 +579,13 @@ _OPENER = urllib.request.build_opener(_RedirectGuard)
 
 
 def fetch(url: str, max_bytes: int = MAX_FILE) -> bytes:
-    u = urlparse(url)
-    if u.scheme != "https" or u.hostname not in ALLOWED_HOSTS:
-        raise ValueError(f"未允許的下載 host：{u.hostname}")
+    if not _url_allowed(url):
+        raise ValueError(f"未允許的下載 host：{urlparse(url).hostname}")
     req = urllib.request.Request(url, headers={"User-Agent": f"skill-check/{VERSION}"})
     with _OPENER.open(req, timeout=30) as resp:
-        final = urlparse(resp.geturl())
-        if final.scheme != "https" or final.hostname not in ALLOWED_HOSTS:
-            raise ValueError(f"最終 URL host 未允許：{final.hostname}")
+        if not _url_allowed(resp.geturl()):
+            raise ValueError(
+                f"最終 URL host 未允許：{urlparse(resp.geturl()).hostname}")
         data = resp.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise ValueError(f"檔案超過 {max_bytes // 1024 // 1024}MB 上限")
@@ -367,7 +617,7 @@ def download_github(url: str, tmp: Path):
     owner, repo, ref, path = parse_github_url(url)
     meta = {"owner": owner, "repo": repo}
     try:
-        repo_meta = fetch_json(f"https://api.github.com/repos/{owner}/{repo}")
+        repo_meta = fetch_json(f"{github_api_base()}/repos/{owner}/{repo}")
     except urllib.error.HTTPError as e:
         if e.code in (403, 429):
             raise RuntimeError("GitHub API 限流，完整性無法驗證，紅燈停手") from e
@@ -379,6 +629,8 @@ def download_github(url: str, tmp: Path):
                  "license": ((repo_meta.get("license") or {}).get("spdx_id")),
                  "created_at": repo_meta.get("created_at"),
                  "pushed_at": repo_meta.get("pushed_at"),
+                 "stars": repo_meta.get("stargazers_count"),
+                 "forks": repo_meta.get("forks_count"),
                  "default_branch": repo_meta.get("default_branch")})
     if meta["owner_login"] and meta["owner_login"].lower() != owner.lower():
         findings.append(Finding("紅", "rotsquatting",
@@ -388,6 +640,16 @@ def download_github(url: str, tmp: Path):
         findings.append(Finding("黃", "archived", "repo 已封存（archived）"))
     if not meta["license"]:
         notes.append("repo 無授權標示（license 缺失）")
+    # owner 帳號年齡（信譽訊號，只升黃；查詢失敗不擋審查但明說）
+    try:
+        owner_meta = fetch_json(f"{github_api_base()}/users/{owner}")
+        meta["owner_created_at"] = owner_meta.get("created_at")
+    except Exception as e:
+        notes.append(f"owner 信譽查詢失敗（{e}），信譽訊號不完整")
+    findings += reputation_findings(meta)
+    if meta.get("stars") is not None:
+        notes.append(f"來源信譽（推測訊號）：stars {meta.get('stars')}／"
+                     f"forks {meta.get('forks')}／最近更新 {meta.get('pushed_at')}")
     try:
         created = datetime.fromisoformat(
             (meta["created_at"] or "").replace("Z", "+00:00"))
@@ -401,7 +663,7 @@ def download_github(url: str, tmp: Path):
     # branch/ref → commit SHA（pin）
     try:
         commit = fetch_json(
-            f"https://api.github.com/repos/{owner}/{repo}/commits/"
+            f"{github_api_base()}/repos/{owner}/{repo}/commits/"
             f"{urllib.parse.quote(ref, safe='')}")
         sha = commit["sha"]
     except urllib.error.HTTPError as e:
@@ -413,7 +675,7 @@ def download_github(url: str, tmp: Path):
     # 全樹
     try:
         tree = fetch_json(
-            f"https://api.github.com/repos/{owner}/{repo}/git/trees/{sha}?recursive=1")
+            f"{github_api_base()}/repos/{owner}/{repo}/git/trees/{sha}?recursive=1")
     except urllib.error.HTTPError as e:
         if e.code in (403, 429):
             raise RuntimeError("GitHub API 限流，全樹清單取得失敗，紅燈停手") from e
@@ -703,6 +965,126 @@ def sandbox_trial(skill_dir: Path, files, fast: bool):
     return notes, findings, summary
 
 
+def reaudit(root: Path) -> int:
+    """定期複審：掃全部已裝技能 + registry 核准基準對帳。
+    hash 漂移=黃、危險能力新增=紅、來源 repo archived=黃、id 變更=紅。
+    快掃（文字+AST，不跑沙箱）；不建排程，排程由外層決定。"""
+    if not root.is_dir():
+        print(f"🔴 紅燈：複審目錄 {root} 不存在，停手。")
+        return 30
+    reg = registry_path()
+    records, reg_error = read_registry(reg)
+    if reg_error:
+        print(f"🔴 紅燈：{reg_error}")
+        return 20
+    approved: dict[str, dict] = {}
+    for r in records:
+        if r.get("type") == "approved" and r.get("identity"):
+            approved[r["identity"]] = r
+    skill_dirs = [root] if (root / "SKILL.md").is_file() else sorted(
+        d for d in root.iterdir() if d.is_dir() and (d / "SKILL.md").is_file())
+    counts = {"綠": 0, "黃": 0, "紅": 0}
+    lines = []
+    for skill_dir in skill_dirs:
+        files, findings, _notes = collect_files(skill_dir)
+        solicits = False
+        for rel, _p, data, exe, interp in files[:MAX_FILES]:
+            if Path(rel).suffix not in TEXT_SUFFIXES and not exe:
+                continue
+            text = data.decode("utf-8", errors="replace")
+            for f in scan_text(rel, text, executable=exe):
+                findings.append(f)
+                if f.cat == "索取憑證":
+                    solicits = True
+            if Path(rel).suffix == ".py" or interp in ("python3", "python"):
+                findings += scan_python_ast(rel, text)
+            elif Path(rel).suffix in (".js", ".mjs", ".ts"):
+                findings += scan_js(rel, text)
+        digest = content_hash(files)
+        caps = detect_capabilities(files, solicits)
+        identity = f"local:{skill_dir.resolve()}"
+        baseline = approved.get(identity)
+        drift = ""
+        if baseline is None:
+            drift = "無核准基準"
+        elif baseline.get("hash") != digest:
+            prev_caps = baseline.get("capabilities") or []
+            new_caps = [c for c in caps if c not in prev_caps]
+            dangerous = [c for c in new_caps if c in ("連外", "索取憑證")]
+            if dangerous:
+                findings.append(Finding(
+                    "紅", "能力升級",
+                    f"比核准版多了「{'、'.join(dangerous)}」能力"))
+                drift = "hash 漂移+危險能力新增"
+            else:
+                findings.append(Finding("黃", "hash 漂移",
+                                        "內容與核准基準不同，未核准變更"))
+                drift = "hash 漂移"
+        else:
+            drift = "與核准基準一致"
+        reds = [f for f in findings if f.level == "紅"]
+        yellows = [f for f in findings if f.level == "黃"]
+        light = "紅" if reds else ("黃" if yellows else "綠")
+        counts[light] += 1
+        icon = {"綠": "🟢", "黃": "🟡", "紅": "🔴"}[light]
+        top = (reds + yellows)[0] if (reds or yellows) else None
+        lines.append(f"{icon} {skill_dir.name}：{drift}"
+                     + (f"；{top}" if top else ""))
+    # 來源 repo 對帳（github 核准基準）：archived/改名/id 變更
+    repo_lines = []
+    for identity, base in sorted(approved.items()):
+        if not identity.startswith("github:"):
+            continue
+        owner_repo = identity[len("github:"):].split("@")[0]
+        if "/" not in owner_repo:
+            continue
+        owner, repo = owner_repo.split("/", 1)
+        try:
+            meta = fetch_json(f"{github_api_base()}/repos/{owner}/{repo}")
+        except Exception as e:
+            counts["黃"] += 1
+            repo_lines.append(f"🟡 {owner_repo}：來源 repo 查詢失敗（{e}），"
+                              f"對帳不完整")
+            continue
+        problems = []
+        if base.get("repo_id") and meta.get("id") != base["repo_id"]:
+            problems.append(("🔴", "repo numeric id 變更（可能搶註/重建）"))
+            counts["紅"] += 1
+        if base.get("owner_id") and \
+                (meta.get("owner") or {}).get("id") != base["owner_id"]:
+            problems.append(("🔴", "owner numeric id 變更（repo 已轉讓）"))
+            counts["紅"] += 1
+        if meta.get("archived"):
+            problems.append(("🟡", "來源 repo 已 archived"))
+            counts["黃"] += 1
+        if problems:
+            repo_lines += [f"{icon} {owner_repo}：{msg}"
+                           for icon, msg in problems]
+        else:
+            repo_lines.append(f"🟢 {owner_repo}：來源 repo 正常"
+                              f"（id/archived 對帳通過）")
+    print(f"定期複審：{root} 共 {len(skill_dirs)} 支已裝技能（快掃，"
+          f"未跑沙箱；閘門 v{VERSION}）")
+    for ln in lines:
+        print(f"  {ln}")
+    if repo_lines:
+        print("來源 repo 對帳：")
+        for ln in repo_lines:
+            print(f"  {ln}")
+    print(f"摘要：綠 {counts['綠']}／黃 {counts['黃']}／紅 {counts['紅']}")
+    append_registry(reg, {
+        "type": "reaudit", "identity": f"reaudit:{root.resolve()}",
+        "date": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "counts": counts, "skills": len(skill_dirs),
+        "gate_version": VERSION})
+    print(f"紀錄：{reg}（reaudit 已記）")
+    if counts["紅"]:
+        return 20
+    if counts["黃"]:
+        return 10
+    return 0
+
+
 def main() -> int:
     argv = sys.argv[1:]
     fast = "--fast" in argv
@@ -721,6 +1103,20 @@ def main() -> int:
         else:
             args.append(a)
         i += 1
+    if "--reaudit" in argv:
+        rest = [a for a in args if a != "--reaudit"]
+        if len(rest) > 1:
+            print(__doc__)
+            return 30
+        if rest:
+            root = Path(rest[0]).expanduser().resolve()
+        elif os.environ.get("SKILL_AUDIT_INSTALLED_DIR"):
+            root = Path(os.environ["SKILL_AUDIT_INSTALLED_DIR"]).expanduser()
+        elif (Path.home() / "workspace/custom-skills").is_dir():
+            root = Path.home() / "workspace/custom-skills"
+        else:
+            root = Path.cwd()
+        return reaudit(root)
     if len(args) != 1:
         print(__doc__)
         return 30
@@ -778,6 +1174,11 @@ def main() -> int:
             findings.append(f)
             if f.cat == "索取憑證":
                 solicits = True
+        suffix = Path(rel).suffix
+        if suffix == ".py" or _interp in ("python3", "python"):
+            findings += scan_python_ast(rel, text)
+        elif suffix in (".js", ".mjs", ".ts"):
+            findings += scan_js(rel, text)
         for url in URL_RE.findall(normalize(text)):
             try:
                 host = urlparse(url).hostname or ""
