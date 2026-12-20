@@ -12,7 +12,7 @@ pinned version and hash. The bundled scanner
 it never installs, executes, or edits the skills it scans, and it makes
 no network requests.
 
-## Automatic Gate (default path, v16)
+## Automatic Gate (default path, v17)
 
 The user only pastes a link. The agent runs the gate automatically and
 replies with one traffic-light line — no manual steps for the user:
@@ -25,7 +25,7 @@ python3 scripts/skill_check.py <path> --approve --ack "specific reason"  # basel
 python3 scripts/skill_check.py <path> --provenance owner/repo  # or unknown
 python3 scripts/skill_check.py --reaudit [installed-dir]  # manual re-audit
 python3 scripts/skill_check.py <URL> --json  # machine-readable: light/exit_code/findings/next_command/decided
-# LLM semantic layer runs BY DEFAULT on the install-audit path (v16);
+# LLM semantic layer runs BY DEFAULT on the install-audit path (v17);
 # --no-semantic disables it but caps the light at yellow and ack
 # cannot land the install. Already-red candidates are never sent
 # to the backend. First line states semantic status + backend.
@@ -197,6 +197,62 @@ attack test — each attack first failed on v5):
   `scripts/audit_skills.py` is a read-only inventory scanner that
   imports its patterns from the gate — **the gate is authoritative**
   for install decisions.
+
+What v17 adds (five-reviewer re-audit of v16, median 6.6 — safety
+6.6 / detection 7.3 / supply-chain 6.0 / UX 7.4 / quality 5.7):
+
+- **Masking is per-line and structure-preserving.** A `password=` or
+  cookie line no longer swallows the rest of the candidate; line
+  count is preserved, and email, phone numbers, 12-word mnemonic
+  runs, and private-key bodies are masked before anything is sent
+  to a backend or printed.
+- **Backend supply chain.** The semantic backend runs with an env
+  allowlist, isolated cwd/HOME, rlimits, and a pid namespace (plus
+  process-group/descendant monitoring) so a `setsid` daemon cannot
+  outlive the audit. Backend identity binds the executable hash and
+  the actual provider/model reported on stderr; `--reaudit`
+  compares it against the baseline. A backend supplied only via
+  environment or a PATH override caps at yellow and cannot land an
+  install after ack — pass `--semantic-cmd` explicitly for green.
+  `next_command` masks secrets embedded in commands, and an
+  already-acked red candidate is still never sent to the backend.
+- **Semantic double review.** Two independent backend runs (different
+  prompt order, different model tier when the pool offers one);
+  disagreement caps at yellow. Severity floors: solicit is red,
+  execute/download/other cannot be `note`. Quotes must carry
+  vocabulary binding them to their speech act. Verdicts are cached
+  by candidate+backend hash, backed by a registry digest.
+- **Sandbox facts.** strace reconstruction follows clone/fork fd+cwd
+  inheritance, `fcntl`/`dup3`, unfinished/resumed lines, and
+  `execveat`/`getdents`. HOME writes are judged from the snapshot
+  diff (non-owned = yellow; shell-rc/autostart/systemd/gitconfig/
+  local-bin = red), not text regex. Decoy files and the credential
+  path pattern share one source list. Fingerprint consistency:
+  uid/gid 1000 matches passwd/status, pid/ppid, environ, cmdline,
+  benign HOME files, and a complete root directory.
+- **Carriers.** Keys are judged like values; array/sibling values
+  are joined before judging (split commands surface); depth/value
+  truncation and parse failures cap yellow; content sniffing parses
+  structured carriers regardless of suffix; `.env` dangerous keys
+  (`LD_PRELOAD`, `PATH`, …) raise yellow; command shape is judged
+  structurally, prose metadata mentions downgrade to a note, and
+  duplicate hits count once.
+- **Performance / operations.** JS taint propagation is shared
+  set-intersection BFS across layers; const-folding estimates size
+  before allocating (format/`%`/replace/join/repeat); long lines
+  are window-scanned in every layer without expansion; perf tests
+  assert time and RSS. Reaudit enumerates symlink/excluded skills
+  recursively, reconciles sources under a deadline with stderr
+  progress, prints bulk migration commands, and never evicts cache
+  entries for skills an interrupted run did not reach. Registry and
+  caches have size caps with rotation/compaction.
+
+Honest ceiling (v17): double review raises the cost of a forged
+clean verdict but cannot prove a backend was not bought by an
+in-candidate injection; provider/model identity is bound only when
+the backend reports it. Fake `/proc` is still a static decoy.
+macOS sandbox-exec remains unverified. Green still means only
+"no known pattern matched and the audit was complete".
 
 What v16 adds (five-reviewer re-audit of v15, median 6.4 — safety
 6.4 / detection 6.4 / supply-chain 6.7 / UX 7.3 / quality 6.0; the
