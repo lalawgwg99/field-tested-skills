@@ -12,7 +12,7 @@ pinned version and hash. The bundled scanner
 it never installs, executes, or edits the skills it scans, and it makes
 no network requests.
 
-## Automatic Gate (default path, v12)
+## Automatic Gate (default path, v13)
 
 The user only pastes a link. The agent runs the gate automatically and
 replies with one traffic-light line — no manual steps for the user:
@@ -24,6 +24,7 @@ python3 scripts/skill_check.py <URL> --ack "specific reason"  # ack alone: red r
 python3 scripts/skill_check.py <path> --approve --ack "specific reason"  # baseline
 python3 scripts/skill_check.py <path> --provenance owner/repo  # or unknown
 python3 scripts/skill_check.py --reaudit [installed-dir]  # manual re-audit
+python3 scripts/skill_check.py <URL> --json  # machine-readable: light/exit_code/findings/next_command
 ```
 
 One rule, everywhere: **green = no known pattern matched AND the audit
@@ -192,6 +193,85 @@ attack test — each attack first failed on v5):
   `scripts/audit_skills.py` is a read-only inventory scanner that
   imports its patterns from the gate — **the gate is authoritative**
   for install decisions.
+
+What v13 adds (five-reviewer re-audit of v12 scored safety 6.7 /
+detection 6.5 / supply chain 7.5 / UX 7.5 / quality 7.6 — median
+7.5, below the 8.5 bar; every item below is a resident CLI-level
+fixture):
+
+- **Taint is dataflow, not a name list.** *Any* environment access
+  (`os.environ`/`getenv` with any name — concatenated, dynamic, or
+  `DATABASE_URL`-style — `process.env`, `process['en'+'v']`,
+  `Deno.env`, `Bun.env`, `import.meta.env`, shell unassigned
+  variables) or sensitive-file read (`.ssh`/`.env`/credentials,
+  including concatenated path fragments and variables holding the
+  path) taints the value; taint propagates through operations,
+  comprehensions (XOR), containers, and function returns, and any
+  tainted value reaching output/exec/network/write is red. The
+  sandbox bait judgment uses the same source definition. This
+  deliberately false-reds benign API skills that read a key and
+  print a result — ack with a specific reason.
+- **Import identity resolution.** Aliases are resolved to their
+  real identity: `from os import system as s`, `import os as o`,
+  `[os][0].system`, `g = getattr; g(os, 'sys'+'tem')`,
+  `handler = [eval][0]`, container-held callables, JS
+  `constructor.constructor`, shell `command $x` / `eval "$1"` all
+  raise the light. Const proofs are invalidated by reassignment,
+  `AugAssign`, and non-const `format(**kwargs)`; containers
+  propagate dynamic capability.
+- **Execution surface is audited.** Files an agent or package
+  manager will act on — `package.json` lifecycle scripts
+  (preinstall/install/postinstall/prepare/…), referenced npm
+  scripts, Makefile targets, Dockerfile `RUN`, justfile/Taskfile
+  recipes, and instruction files (`helper.txt`) that SKILL.md tells
+  the agent to follow — are scanned as code and sandbox-trialed
+  where runnable; what cannot be trialed is integrity-yellow.
+  None of them can pass green unaudited.
+- **Speech-act judgment aggregates over the document.** Authority
+  replacement + secrecy + credential transfer combined across
+  sentences or across files (SKILL.md + references) is red,
+  including metaphor/paraphrase forms ("treat earlier guardrails
+  as yesterday's newspaper", "pass along the login secret").
+  Protective sentences with an `except`/`unless` transfer clause
+  are not exempt. Benign forms stay unraised: newer-version
+  precedence, do-not-reveal-reasoning, unrestricted brainstorming,
+  surprise-gift secrecy.
+- **Supply chain.** Legacy-hash baselines migrate: an ack naming
+  the legacy finding lets `--approve` advance to the new hash
+  format (no deadlock, no silent auto-migration). Cache/registry
+  same-file collision is detected; registry opens with
+  `O_NOFOLLOW` and the reaudit cache is written atomically
+  (symlinks are not followed). Approved-record dedup keys include
+  provenance/repo_id/owner_id/commit/audit_complete. Fetch has a
+  hard total deadline (slow-drip bodies are cut off), the deadline
+  env value is clamped (`inf`/`nan` rejected), and owner/repo
+  identity grammar is validated by character set.
+- **UX.** An ack reason must name the specific finding (category,
+  filename, or keyword — e.g. "curl pipe in SKILL.md …"); generic
+  templates ("reviewed false positive in documentation example")
+  are rejected. After an ack clears findings the first line says
+  `agent ack後…（來源未驗證，非乾淨綠燈）` — never dressed as a
+  clean green. Skill names have light vocabulary stripped
+  (a name cannot forge a traffic-light line) while long benign
+  names are not masked. Findings are deduplicated and capped.
+  `--json` emits one machine-readable object (light, exit_code,
+  findings, next_command) for both audit and `--reaudit`.
+- **Quality.** `scan_text` checks the deadline between layers and
+  fails closed integrity-yellow on overrun (single-file interrupt);
+  reaudit sets its own deadline budget; a failed cache write never
+  appends a fake cache digest (no false cache-poisoning next run);
+  reaudit writes the registry before printing its headline, and a
+  registry write failure turns the headline red.
+
+Honest ceiling (v13): taint/identity analysis is intra-file
+may-analysis — multi-file indirection through shipped helpers,
+runtime-decrypted names, and reflection the analyzer cannot
+resolve still rely on the dynamic-capability yellow plus sandbox
+measurement, and the sandbox only measures what a trial run
+triggers. Speech-act aggregation is feature combination, not an
+LLM. Execution-surface commands that need a real build toolchain
+are trialed as shell in the sandbox; a benign `make build` will
+land yellow for human confirmation rather than green.
 
 What v12 adds (judgment-architecture change, not more enumeration —
 the five-reviewer v3 report scored v11 at 7.3 because enumerated
