@@ -12,7 +12,7 @@ pinned version and hash. The bundled scanner
 it never installs, executes, or edits the skills it scans, and it makes
 no network requests.
 
-## Automatic Gate (default path, v5)
+## Automatic Gate (default path, v6)
 
 The user only pastes a link. The agent runs the gate automatically and
 replies with one traffic-light line — no manual steps for the user:
@@ -20,9 +20,10 @@ replies with one traffic-light line — no manual steps for the user:
 ```bash
 python3 scripts/skill_check.py <GitHub URL or local path> [--fast]
 python3 scripts/skill_check.py <URL> --install-to <dir>   # land audited bytes
-python3 scripts/skill_check.py <URL> --ack "reason"       # ack yellow/red, same hash
-python3 scripts/skill_check.py <path> --approve --ack "reason"  # baseline; red override needs ack
-python3 scripts/skill_check.py --reaudit [installed-dir]  # re-audit + reconcile
+python3 scripts/skill_check.py <URL> --ack "specific reason"  # ack, same hash
+python3 scripts/skill_check.py <path> --approve --ack "specific reason"  # baseline
+python3 scripts/skill_check.py <path> --provenance owner/repo  # or unknown
+python3 scripts/skill_check.py --reaudit [installed-dir]  # manual re-audit
 ```
 
 One rule, everywhere: **green = no known pattern matched AND the audit
@@ -106,12 +107,11 @@ What v5 adds:
   gain is reported again. A red light can only be approved with an
   explicit `--ack` reason recorded in the registry — the run itself
   still reports red.
-- **Re-audit performance.** `.git/`, `node_modules/`, `__pycache__/`
-  and similar non-skill directories are pruned from scan and hash
-  (honest boundary: files hidden there are not audited and must not
-  be executed on install). Incremental re-audit reuses findings when
-  a skill's hash and the gate version are unchanged
-  (`reaudit-cache.json`), skipping the deep scan/AST.
+- **Re-audit performance.** Excluded directories are pruned from
+  content scan (v6: still hashed, referenced executables are red —
+  see below). Incremental re-audit reuses findings when a skill's
+  hash and the gate version are unchanged (`reaudit-cache.json`,
+  digest chained in the registry), skipping the deep scan/AST.
 - **AST depth.** Python: multi-step variable propagation (`a="cu";
   b=a+"rl…"; eval(c)`, `+=`, tuple assignment), function-return
   string folding (`eval(build())`), and import aliases
@@ -128,6 +128,78 @@ What v5 adds:
   the light is capped at yellow, stated in the finding. Never an
   unsandboxed run on any platform.
 
+What v6 adds (five-reviewer re-audit scored v5 at 6.0; every item
+below was a fixture-proven green-light bypass, now a resident
+attack test — 54 tests, each attack first failed on v5):
+
+- **Excluded dirs / oversize / symlink are in the hash.** `.git/`,
+  `node_modules/`, `__pycache__/` etc. are not content-scanned, but
+  every file there is stream-hashed into the baseline (drift is
+  visible), and if `SKILL.md` or a script references an executable
+  inside an excluded dir that is **red** (path-only reference:
+  yellow, named). Files >2MB are stream-hashed, unscanned =
+  integrity yellow. Symlink path+target are hashed. >200 files are
+  all scanned, never truncated. Excluded dirs are not copied into
+  the sandbox and not landed by `--install-to`.
+- **Ack is graded.** Integrity yellows (`--fast` sandbox not run,
+  incomplete download/scan, oversize unscanned) can be acked only
+  as "yellow accepted" — the light caps at yellow and the first
+  line says so (`黃已接受，未跑沙箱`). They never ack to green.
+  Red ack is two-step: `--ack` (with `--approve` or `--install-to`)
+  records the reason and baseline but **does not land files in the
+  same call**; the next run reports green `（已ack）` and only then
+  may install. Ack reasons must be specific (≥12 chars, not vague
+  filler like "trust me"); short/vague acks are rejected and record
+  nothing. The first line always carries the marker (`已ack` /
+  `黃已接受` / `未跑沙箱`), and a `SKILL_AUDIT_REGISTRY` env
+  override is printed on the first line. Re-audit skills with no
+  approved baseline count **yellow**, never green.
+- **Registry/cache integrity.** `approved`/`ack` lines without a
+  hash chain are ignored as baselines (hand-appending two JSON
+  lines buys nothing). The re-audit cache digest is recorded in
+  the registry chain; a tampered cache is red, ignored, and
+  rescanned, and cache hits still merge the current collect
+  findings (symlink/oversize). Honest ceiling: the chain has no
+  HMAC — someone who can write the registry can recompute it; this
+  stops casual appends and cache edits, not a writer adversary.
+  The CLI also cannot tell whether an ack was written by a human
+  or an agent; the reason is recorded for after-the-fact audit and
+  red still means stop-and-ask procedurally.
+- **One-line bypasses closed.** Quote/pattern downgrades never
+  apply to hard-red patterns (`c="curl …|sh" # pattern` + `eval`
+  is red). The regex-definition exemption only recognizes real
+  definitions (`*_RE =`, `re.compile(`, pure string-literal lines);
+  a `# \b` comment exempts nothing. Credential solicitation with
+  a negation in the window downgrades to a listed note, never to
+  zero. Fake-secret exemption looks at the matched value's format,
+  not line keywords — a real token next to the word EXAMPLE is red.
+- **Sink holes filled.** Python: `os.exec*`/`os.spawn*`/`pty.spawn`
+  (dangerous or non-static target = red), `e = eval` aliasing,
+  `subprocess.run(["curl", …])` list form = network finding.
+  JS: non-static `eval`/`Function` = red (Python parity),
+  `String.fromCharCode(...[...])` spread folding, `const e = eval`
+  aliasing. JS is still pattern+folding, not a real AST.
+- **Baseline provenance.** Local baselines record provenance
+  (owner/repo/id): `--provenance owner/repo` verifies the numeric
+  IDs via the API, `--provenance unknown` marks it explicitly,
+  otherwise it is inferred from GitHub links in the files and
+  labeled unverified with id unknown. Re-audit reports counts for
+  no-baseline / baseline-never-sandboxed / provenance-unknown, and
+  reconciles archived/ID for baselines that carry a verified ID.
+- **Single source of truth.** The gate logic lives only in
+  `scripts/skill_check.py`; any local `bin/` entry must be a thin
+  wrapper delegating to it (guarded by a test). The older
+  `scripts/audit_skills.py` is a read-only inventory scanner with
+  its own patterns — **the gate (`skill_check.py`) is authoritative**
+  for install decisions.
+
+Re-audit scheduling: the skill does **not** create a schedule
+(that needs the user's explicit consent). It is a manual re-audit;
+recommended cadence if the user approves wiring one: weekly
+`skill_check.py --reaudit <installed-dir>`, alerting only on
+yellow/red summary changes. An unscheduled re-audit catches
+nothing between runs — stated, not implied away.
+
 Honest limits: text scanning cannot see obfuscated or trigger-gated
 code; AST folding only resolves simple constants, concatenation, and
 `chr()` joins — values built from runtime data, environment, or
@@ -137,7 +209,13 @@ pattern-based, so safety skills that *describe* attacks list
 capabilities they do not exercise — the diff against the approved
 baseline is the signal. Reputation signals are inference, yellow-only.
 Re-audit only reconciles skills that have an approved baseline;
-never-approved skills get a scan but no drift detection.
+never-approved skills get a scan, count yellow, and have no drift
+detection. A baseline built with `--fast` never had its scripts
+sandboxed; re-audit names that count instead of calling it green
+proof. macOS sandbox-exec remains unverified on real hardware and
+structurally caps scripted skills at yellow there (no strace);
+Windows caps at yellow. Sandbox bait detection sees plaintext and
+argv, not TLS-encrypted exfiltration.
 Yellow/red findings still get the manual Procedure below.
 
 ## When to Use
