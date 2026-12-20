@@ -12,7 +12,7 @@ pinned version and hash. The bundled scanner
 it never installs, executes, or edits the skills it scans, and it makes
 no network requests.
 
-## Automatic Gate (default path, v4)
+## Automatic Gate (default path, v5)
 
 The user only pastes a link. The agent runs the gate automatically and
 replies with one traffic-light line — no manual steps for the user:
@@ -20,7 +20,8 @@ replies with one traffic-light line — no manual steps for the user:
 ```bash
 python3 scripts/skill_check.py <GitHub URL or local path> [--fast]
 python3 scripts/skill_check.py <URL> --install-to <dir>   # land audited bytes
-python3 scripts/skill_check.py <URL> --ack "reason"       # ack yellow, same hash
+python3 scripts/skill_check.py <URL> --ack "reason"       # ack yellow/red, same hash
+python3 scripts/skill_check.py <path> --approve --ack "reason"  # baseline; red override needs ack
 python3 scripts/skill_check.py --reaudit [installed-dir]  # re-audit + reconcile
 ```
 
@@ -55,7 +56,8 @@ What v3 guarantees (each was an adversarial-review P0):
   recorded; an ID change against the approved baseline is red.
   Archived repos raise yellow; every redirect hop must stay https on
   an allowlisted host; path traversal and outward symlinks are red.
-- **Sandbox: bubblewrap only.** No bwrap = no trial run + yellow.
+- **Sandbox: bubblewrap (Linux) / sandbox-exec (macOS, unverified).**
+  No sandbox = no trial run + yellow; Windows caps at yellow.
   There is no unsandboxed or network-only fallback. Random realistic
   bait keys, stdin closed, resource limits, encoded-bait variants
   checked. Bait exfiltration = red; a mere outbound send attempt =
@@ -93,6 +95,38 @@ What v4 adds:
   fails closed red. Both paths have local fake-server tests; the
   loopback test hook only activates with an explicit env flag and only
   for loopback hosts.
+
+What v5 adds:
+
+- **Approved baselines for the installed set.** Every installed skill
+  can carry an approved hash baseline plus a hash-bound `--ack` reason
+  for its known findings (false positives included). Re-audit then
+  reports green only when hash matches the baseline and findings are
+  acked; any content change invalidates the ack and drift/capability
+  gain is reported again. A red light can only be approved with an
+  explicit `--ack` reason recorded in the registry — the run itself
+  still reports red.
+- **Re-audit performance.** `.git/`, `node_modules/`, `__pycache__/`
+  and similar non-skill directories are pruned from scan and hash
+  (honest boundary: files hidden there are not audited and must not
+  be executed on install). Incremental re-audit reuses findings when
+  a skill's hash and the gate version are unchanged
+  (`reaudit-cache.json`), skipping the deep scan/AST.
+- **AST depth.** Python: multi-step variable propagation (`a="cu";
+  b=a+"rl…"; eval(c)`, `+=`, tuple assignment), function-return
+  string folding (`eval(build())`), and import aliases
+  (`import subprocess as sp; sp.run(...)`,
+  `from os import system as s`). JS: template-literal concatenation
+  and `String.fromCharCode(...)` command assembly feeding
+  `eval`/`Function`/`exec`/`spawn`/`setTimeout`. Benign fixtures for
+  each must stay non-red; attack fixtures must stay red (tests).
+- **Cross-platform sandbox.** Linux: bubblewrap. macOS:
+  `sandbox-exec` with a generated SBPL profile (deny network, write
+  only the temp copy) — **not yet verified on a real Mac** (developed
+  on Linux; only platform detection and argv/profile assembly are
+  unit-tested). Windows: no sandbox support, trial run skipped and
+  the light is capped at yellow, stated in the finding. Never an
+  unsandboxed run on any platform.
 
 Honest limits: text scanning cannot see obfuscated or trigger-gated
 code; AST folding only resolves simple constants, concatenation, and
