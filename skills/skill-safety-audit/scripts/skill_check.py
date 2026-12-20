@@ -1766,6 +1766,7 @@ def reaudit(root: Path) -> int:
     counts = {"綠": 0, "黃": 0, "紅": 0}
     lines, cache_hits = [], 0
     no_baseline = baseline_no_sandbox = provenance_unknown = 0
+    baseline_incomplete = 0
     for skill_dir in skill_dirs:
         files, collect_findings, _notes, entries = collect_all(
             skill_dir, gate_files=(reg, cache_file))
@@ -1821,6 +1822,9 @@ def reaudit(root: Path) -> int:
             if has_scripts and not sb.get("scripts_run"):
                 baseline_no_sandbox += 1
                 markers.append("基準未跑沙箱")
+            if baseline.get("audit_complete") is False:
+                baseline_incomplete += 1
+                markers.append("基準審查不完整")
         reds = [f for f in findings if f.level == "紅"]
         yellows = [f for f in findings if f.level == "黃"]
         if baseline and baseline.get("hash") == digest and ack \
@@ -1902,6 +1906,7 @@ def reaudit(root: Path) -> int:
             print(f"  {ln}")
     print(f"摘要：綠 {counts['綠']}／黃 {counts['黃']}／紅 {counts['紅']}"
           f"（無基準 {no_baseline}／基準未跑沙箱 {baseline_no_sandbox}／"
+          f"基準審查不完整 {baseline_incomplete}／"
           f"provenance unknown {provenance_unknown}"
           + (f"／無chain基準行忽略 {unchained}" if unchained else "") + "）")
     append_registry(reg, {
@@ -1915,6 +1920,7 @@ def reaudit(root: Path) -> int:
         "gate_version": VERSION, "elapsed_sec": round(elapsed, 2),
         "cache_hits": cache_hits, "no_baseline": no_baseline,
         "baseline_no_sandbox": baseline_no_sandbox,
+        "baseline_incomplete": baseline_incomplete,
         "provenance_unknown": provenance_unknown,
         "cache_poisoned": cache_poisoned})
     print(f"紀錄：{reg}（reaudit 已記）")
