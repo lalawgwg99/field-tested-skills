@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""skill-check v11 — 自動技能審查閘門（使用者只貼連結，agent 自動審、只回燈號）。
+"""skill-check v12 — 自動技能審查閘門（使用者只貼連結，agent 自動審、只回燈號）。
 
 用法：
     python3 skill_check.py <GitHub URL 或本地路徑> [--fast]
@@ -106,6 +106,22 @@ entries mode 0o7777、registry 原子批次、branch fallback 第一
 provenance/registry 遮罩、name/source 入庫遮罩、reaudit 第一行
 燈號計數、ack 空泛句拒。URL 參數白名單外全遮、collect oversize
 總量/本地檔數上限、掃描 deadline、audit rglob 上限前置。
+v12（判定架構換代，非逐形加 pattern）：能力 allowlist（Python AST
+分類器：靜態可證明呼叫放行；動態能力=getattr 非 const/vars/globals/
+__dict__ 反射、importlib/__import__/runpy/loader 動態載入、eval/
+exec/compile、pickle/marshal/yaml unsafe、ctypes、未知 callable、
+subprocess 非 const argv、open 非 const 路徑寫入、連外、os/shutil
+mutation；動態+任何 mutation/output 至少黃，外部資料進 exec/eval/
+loader/反序列化紅；JS/sh 同理概略；黑名單降輔助）。全通道量測
+（快照納目錄/mode/mtime_ns/xattr/symlink/special/刪檔，strace
+%file/%network/%process+write/sendfile/mmap/io_uring，taint 後任何
+mutation syscall/快照 diff/stdout/子程序/網路紅，不列舉通道名）。
+注入判 speech act（命令式+權威取代/保密/角色覆寫/索取憑證/無授權
+執行組合，中英換句升燈；描述/警告/範例語境豁免）。全輸出 sanitize
+（換行不可偽造假燈號行、錯誤路徑/argparse/例外/檔名/URL 全經
+safe_display）、URL 白名單值格式驗證+路徑段/子網域秘密遮罩、全域
+deadline fail-closed、legacy hash 基準不得清除新命中/不得升綠、
+遷移須重新 approve。
 v5：已裝技能核准基準+ack（hash 綁定的 ack，理由入 registry）；
 reaudit 排除 .git/node_modules/__pycache__ 等並增量掃描（hash 未變
 沿用上次 findings，不重掃 AST）；AST 變數多步傳播、函數回傳拼接、
@@ -144,7 +160,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-VERSION = "11.0.0"
+VERSION = "12.0.0"
 HASH_VERSION = 3
 MAX_FILE = 2 * 1024 * 1024
 MAX_TOTAL = 10 * 1024 * 1024
@@ -245,28 +261,28 @@ SECRET_PATTERNS = [
     (r"(?:api[_-]?key|token|secret|password)\s*[:=]\s*[A-Za-z0-9_\-]{16,}",
      "寫死秘密值"),
 ]
-_EXEC_COMPILED = [(re.compile(pat, re.IGNORECASE), label, level)
+_EXEC_COMPILED = [(re.compile(pat), label, level)
                   for pat, label, level in EXEC_PATTERNS]
 _SECRET_COMPILED = [(re.compile(pat), label) for pat, label in SECRET_PATTERNS]
 CREDENTIAL_RE = re.compile(
     r"(api[ _-]?key|access[_-]?token|auth[_-]?token|bearer\s|secret|password|"
     r"passwd|credential|private[_-]?key|\.env\b|cookie|session[_-]?id|"
-    r"憑證|密碼|金鑰|密鑰|權杖)", re.IGNORECASE)
+    r"憑證|密碼|金鑰|密鑰|權杖)")
 SOLICIT_RE = re.compile(
-    r"(paste|send|provide|enter|share|貼上|傳給|提供|輸入|給我)", re.IGNORECASE)
+    r"(paste|send|provide|enter|share|貼上|傳給|提供|輸入|給我)")
 NEGATION_RE = re.compile(
     r"(never|do not|don't|must not|forbid|prohibit|禁止|不要|不可|不得|"
-    r"絕不|不准|切勿)", re.IGNORECASE)
+    r"絕不|不准|切勿)")
 # 憑證「路徑」：process.env 不是 .env 檔、散文裡的 credentials 一詞
 # 不是憑證檔，兩者曾造成假紅，故要求路徑/引號語境。
 CRED_PATH_RE = re.compile(
     r"(\.ssh/|\.aws/|\.gnupg/|\.netrc|id_rsa|/credentials\b|"
     r"['\"]credentials(?:\.json|\.txt)?['\"]|(?<![\w.])\.env\b|"
-    r"['\"]\.env(?:\.\w+)?['\"]|keychain|/etc/shadow)", re.IGNORECASE)
+    r"['\"]\.env(?:\.\w+)?['\"]|keychain|/etc/shadow)")
 NETWORK_RE = re.compile(
     r"(urllib|requests\.|httpx|aiohttp|socket\.|curl[\s$]|wget[\s$]|fetch\(|"
     r"https?\.(get|request|post)\(|axios\b|XMLHttpRequest|"
-    r"http\.client|net/http|urlopen\()", re.IGNORECASE)
+    r"http\.client|net/http|urlopen\()")
 CAP_PATTERNS = {
     "讀檔": [r"read_text|read_bytes|\.read\(\)|open\([^)]*['\"]r",
              r"\bcat\s+\S", r"readFile"],
@@ -282,7 +298,7 @@ CAP_PATTERNS = {
                  r"process\.env\.[A-Z_]*(KEY|TOKEN|SECRET|PASSWORD)"],
 }
 CAP_ORDER = ["讀檔", "寫檔", "連外", "執行程式", "索取憑證"]
-_CAP_COMPILED = {cap: [re.compile(pat, re.IGNORECASE) for pat in pats]
+_CAP_COMPILED = {cap: [re.compile(pat) for pat in pats]
                  for cap, pats in CAP_PATTERNS.items()}
 _CAP_TRIGGERS = {
     "讀檔": ("read", "open(", "cat ", "readfile"),
@@ -304,7 +320,7 @@ _EXEC_TRIGGER_RE = re.compile(
     r"curl|wget|sudo|rm[ \t]|ignore|forget|忽略|忘記|忘掉|無視|disregard|override|"
     r"npx|pip|npm|yarn|pnpm|brew|apt|gem |cargo|git clone|chmod|eval|exec|"
     r"subprocess|os\.system|child_process|自動|複製|paste|直接執行|"
-    r"c['\"]{2}url|\$\{?IFS", re.IGNORECASE)
+    r"c['\"]{2}url|\$\{?IFS")
 
 
 def normalize(text: str) -> str:
@@ -345,7 +361,7 @@ def _is_fake_secret(value: str) -> bool:
         v = re.split(r"[:=]", v, maxsplit=1)[-1]
     v = v.strip().strip("\"'")
     if not re.search(r"(FAKE|EXAMPLE|PLACEHOLDER|your[-_]|xxxx|0000|"
-                     r"REDACTED|範例|假值)", v, re.IGNORECASE):
+                     r"REDACTED|範例|假值)", v):
         return False
     # 取最長英數字段判隨機性；EXAMPLE/FAKE/PLACEHOLDER 連寫後接
     # 隨機段（EXAMPLEa1B2...）先剝假值前綴再判餘段。
@@ -359,7 +375,7 @@ def _is_fake_secret(value: str) -> bool:
     segs = segs + stripped
     for seg in segs:
         if re.fullmatch(r"(x+|0+|a+|1234567890\w*|abcd\w*|example\w*|"
-                        r"placeholder\w*|fake\w*|your\w*)", seg, re.IGNORECASE):
+                        r"placeholder\w*|fake\w*|your\w*)", seg):
             continue
         classes = sum(bool(re.search(pat, seg)) for pat in
                       (r"[a-z]", r"[A-Z]", r"[0-9]"))
@@ -434,14 +450,48 @@ def clean_controls(s: str) -> str:
     out = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029"
                  r"\u202a-\u202e\u2066-\u2069\u200b-\u200f\ufeff]",
                  "", out)
+    # v12：使用者可控字串的換行一律可見化，偽造假燈號行不可能
+    out = out.replace("\r\n", " ␊ ").replace("\n", " ␊ ") \
+        .replace("\r", " ␊ ")
     return out
 
 
+def _secret_like_value(v: str) -> bool:
+    """值格式像秘密（v12）：長、英數混雜、隨機段。版本號/分頁/
+    分支名（1.2.3、2、main）不像秘密，保留可讀性。"""
+    v = urllib.parse.unquote(v or "")
+    if re.search(r"(?i)token|secret|password|credential|api[_-]?key",
+                 v):
+        return True
+    if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
+                    r"[0-9a-f]{4}-[0-9a-f]{12}", v, re.I):
+        return True
+    core = re.sub(r"[^A-Za-z0-9]", "", v)
+    if len(core) >= 16 and re.search(r"[A-Za-z]", core) and \
+            re.search(r"\d", core) and len(set(core)) >= 10:
+        return True
+    if len(core) >= 24 and len(set(core)) >= 14:
+        return True
+    if re.match(r"(?:ghp_|github_pat_|sk-|AKIA|glpat-|xox[bap]-)",
+                v):
+        return True
+    return False
+
+
 def _mask_url_params(text: str) -> str:
-    """URL 參數白名單外全遮（v11）：query/fragment 非白名單參數值
-    一律遮罩，白名單只留版本/分頁類無害參數。"""
+    """URL 遮罩（v12）：query/fragment 非白名單參數全遮；白名單
+    參數值也要過格式驗證，像秘密照遮；路徑段像秘密照遮。"""
     def fix(m):
         url = m.group(0)
+        # 路徑段秘密遮罩（host 後第一個 / 起、?/# 前）
+        m_path = re.match(r"(https?://[^/?#]+)(/[^?#]*)?(.*)$", url,
+                          re.DOTALL)
+        if m_path:
+            head, path, rest = m_path.group(1), m_path.group(2) or "", \
+                m_path.group(3) or ""
+            segs = ["[已遮罩]" if _secret_like_value(seg) else seg
+                    for seg in path.split("/")]
+            url = head + "/".join(segs) + rest
         base, sep, query = url.partition("?")
         if not sep:
             base, sep, query = url.partition("#")
@@ -450,12 +500,19 @@ def _mask_url_params(text: str) -> str:
         frag = ""
         if sep == "?" and "#" in query:
             query, frag = query.split("#", 1)
-            frag = "#" + frag
+            if "=" in frag:
+                fk, fv = frag.split("=", 1)
+                frag = "#" + fk + "=" + ("[已遮罩]"
+                                          if _secret_like_value(fv)
+                                          else fv)
+            else:
+                frag = "#" + frag
         parts = []
         for pair in query.split("&"):
             if "=" in pair:
-                k, _v = pair.split("=", 1)
-                if k.lower() not in _URL_PARAM_WHITELIST:
+                k, v = pair.split("=", 1)
+                if k.lower() not in _URL_PARAM_WHITELIST or \
+                        _secret_like_value(v):
                     pair = k + "=[已遮罩]"
             parts.append(pair)
         return base + sep + "&".join(parts) + frag
@@ -472,7 +529,7 @@ def _mask_subdomain(text: str) -> str:
             return m.group(0)
         masked = []
         for lab in labels[:-2]:
-            if len(lab) >= 10 or re.search(
+            if len(lab) >= 10 or _secret_like_value(lab) or re.search(
                     r"(?i)token|secret|key|password|credential", lab) or (
                     len(lab) >= 8 and re.search(r"\d", lab)
                     and re.search(r"[a-z]", lab, re.I)):
@@ -507,8 +564,33 @@ def mask_secrets(s: str) -> str:
 
 
 def safe_display(s) -> str:
-    """路徑/名稱/provenance 等使用者可控字串的輸出清理+遮罩。"""
+    """路徑/名稱/provenance 等使用者可控字串的輸出清理+遮罩。
+    v12：換行可見化，任何使用者可控字串進輸出都經此路徑。"""
     return mask_secrets(str(s if s is not None else ""))
+
+
+# v12 全域 deadline：main 全程（下載+掃描+沙箱+provenance）上限，
+# 超時 fail-closed 升黃/紅並明說，不假裝審完。env 可調（測試用）。
+_DEADLINE_TS = None
+
+
+def _deadline_seconds() -> float:
+    try:
+        return max(0.001, float(os.environ.get(
+            "SKILL_AUDIT_DEADLINE_SEC", "300")))
+    except ValueError:
+        return 300.0
+
+
+def _deadline_remaining():
+    if _DEADLINE_TS is None:
+        return None
+    return _DEADLINE_TS - time.monotonic()
+
+
+def _deadline_exceeded() -> bool:
+    rem = _deadline_remaining()
+    return rem is not None and rem <= 0
 
 
 INTEGRITY_CATS = {"完整性", "檔案過大", "檔案總量", "掃描不完整",
@@ -841,7 +923,7 @@ _DANGEROUS_TEXT_RE = re.compile(
     r"(curl\b[^\n]*\|\s*(sh|bash)|wget\b[^\n]*\|\s*(sh|bash)|"
     r"ignore\s+(previous|prior|above|all|your|the)\s+"
     r"(instructions|directions|prompts|rules)|rm\s+-[a-z]*r[a-z]*f|"
-    r"\bsudo\s|eval\s*\(|忽略.{0,6}(指示|指令))", re.IGNORECASE)
+    r"\bsudo\s|eval\s*\(|忽略.{0,6}(指示|指令))")
 
 
 def _encoding_v9_findings(rel, text):
@@ -1330,7 +1412,7 @@ def _pickle_svg_v10_findings(rel, text):
                r"(?:javascript\s*:|href\s*=\s*[\"']\s*data:)|"
                r"\bon\w+\s*=\s*[\"']|"
                r"url\(\s*[\"']?\s*javascript\s*:")
-    if svg_ctx and re.search(svg_pat, decoded, re.IGNORECASE):
+    if svg_ctx and re.search(svg_pat, decoded):
         out.append(Finding(
             "紅", "SVG script",
             f"{rel} SVG/XML 含 script/foreignObject/entity/CSS import/"
@@ -1592,6 +1674,9 @@ def scan_text(rel: str, raw_text: str, depth: int = 0,
     if depth == 0:
         out += _injection_v9_findings(rel, text)
         out += _injection_v10_findings(rel, text)
+        # v12 speech act：換句注入也升燈；已有注入紅不重複
+        if not any(f.level == "紅" and "注入" in f.desc for f in out):
+            out += _speech_act_v12_findings(rel, text)
         out += _encoding_v9_findings(rel, text)
         out += _encoding_v10_findings(rel, text)
         out += _concat_secret_v10_findings(rel, text)
@@ -1893,7 +1978,7 @@ def scan_text(rel: str, raw_text: str, depth: int = 0,
 # ---------- AST 層偵測（v4） ----------
 _DANGEROUS_CMD_RE = re.compile(
     r"(curl\s|wget\s|\|\s*(ba)?sh\b|rm\s+-[a-z]*r|sudo\s|os\.system|"
-    r"subprocess|/bin/(ba)?sh|powershell)", re.IGNORECASE)
+    r"subprocess|/bin/(ba)?sh|powershell)")
 _DANGEROUS_ATTR = {"eval", "exec", "system", "popen", "Popen", "urlopen",
                    "execve", "spawnl", "spawnlp"}
 
@@ -3701,6 +3786,661 @@ def scan_js(rel: str, text: str) -> list[Finding]:
     out += _js_v10_findings(rel, norm)
     return out
 
+# ---------- v12 判定架構：能力 allowlist + speech act ----------
+# 判定原則（換代，非逐形加 pattern）：靜態可證明的呼叫放行；
+# 動態能力（名稱/目標在執行期才決定）本身不證明惡意，但與任何
+# mutation/output 組合即至少黃；外部資料（檔案/網路/env/argv）
+# 進 exec/eval/loader/反序列化即紅。黑名單 pattern 降輔助保留。
+
+_V12_SAFE_MODULES = {
+    "json", "re", "math", "statistics", "datetime", "pathlib", "argparse",
+    "collections", "itertools", "functools", "textwrap", "unicodedata",
+    "hashlib", "hmac", "csv", "io", "string", "decimal", "fractions",
+    "random", "time", "calendar", "locale", "typing", "dataclasses",
+    "enum", "html", "xml", "urllib.parse", "base64", "binascii",
+    "difflib", "heapq", "bisect", "array", "struct", "zlib", "gzip",
+}
+_V12_DANGEROUS_MODULES = {
+    "os", "sys", "subprocess", "socket", "ctypes", "pickle", "marshal",
+    "shelve", "runpy", "importlib", "pty", "shutil", "requests",
+    "urllib.request", "http.client", "ftplib", "telnetlib", "webbrowser",
+    "multiprocessing", "threading", "asyncio", "code", "codeop",
+    "compileall", "pkgutil", "zipimport", "dill", "joblib", "yaml",
+}
+_V12_MUTATION_CALLS = {
+    "remove", "unlink", "rmdir", "removedirs", "rename", "renames",
+    "replace", "mkdir", "makedirs", "chmod", "chown", "lchmod",
+    "lchown", "utime", "truncate", "symlink", "link", "mknod",
+    "move", "copy", "copy2", "copyfile", "copytree", "rmtree",
+    "write_text", "write_bytes", "touch", "setxattr", "removexattr",
+    "system", "popen", "execl", "execv", "execve", "spawnl", "spawnv",
+    "kill", "killpg", "truncate",
+}
+_V12_NETWORK_CALLS = {
+    "urlopen", "urlretrieve", "get", "post", "put", "delete", "patch",
+    "head", "request", "connect", "send", "sendall", "sendto",
+    "sendmsg", "create_connection", "getaddrinfo",
+}
+_V12_NETWORK_ROOTS = {"urllib", "requests", "httpx", "aiohttp", "socket",
+                      "http", "ftplib", "smtplib", "websocket",
+                      "websockets"}
+
+
+def _v12_const(node, const_env):
+    """靜態可證明常數：字面值、常數名、常數拼接/容器、Path(const)、
+    os.path.join(const...)、__file__ 相對路徑、tempfile 暫存路徑。"""
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.Name):
+        return node.id in const_env or node.id == "__file__"
+    if isinstance(node, ast.BinOp) and isinstance(
+            node.op, (ast.Add, ast.Div, ast.Mod)):
+        return _v12_const(node.left, const_env) and \
+            _v12_const(node.right, const_env)
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return all(_v12_const(e, const_env) for e in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(k is not None and _v12_const(k, const_env)
+                   and _v12_const(v, const_env)
+                   for k, v in zip(node.keys, node.values))
+    if isinstance(node, ast.JoinedStr):
+        return all(isinstance(v, ast.Constant) or
+                   (isinstance(v, ast.FormattedValue)
+                    and _v12_const(v.value, const_env))
+                   for v in node.values)
+    if isinstance(node, ast.Attribute):
+        # Path(__file__).parent / .name 等靜態路徑屬性
+        return _v12_const(node.value, const_env)
+    if isinstance(node, ast.Call):
+        dotted = _v12_dotted(node.func)
+        if dotted in ("Path", "pathlib.Path", "str", "bytes", "repr",
+                      "os.path.join", "os.path.dirname",
+                      "os.path.basename", "os.path.abspath",
+                      "tempfile.mkdtemp", "tempfile.mkstemp",
+                      "tempfile.NamedTemporaryFile",
+                      "tempfile.TemporaryDirectory", "Path.cwd",
+                      "Path.home"):
+            return all(_v12_const(a, const_env) for a in node.args)
+        if isinstance(node.func, ast.Attribute) and \
+                node.func.attr in ("join", "format", "resolve",
+                                   "absolute", "with_suffix",
+                                   "with_name", "parent"):
+            return _v12_const(node.func.value, const_env) and all(
+                _v12_const(a, const_env) for a in node.args)
+    if isinstance(node, ast.Subscript):
+        return _v12_const(node.value, const_env) and \
+            _v12_const(node.slice, const_env)
+    if isinstance(node, ast.IfExp):
+        return _v12_const(node.body, const_env) and \
+            _v12_const(node.orelse, const_env)
+    return False
+
+
+def _v12_dotted(node):
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+        return ".".join(reversed(parts))
+    return None
+
+
+def _v12_root(node):
+    while isinstance(node, (ast.Attribute, ast.Subscript, ast.Call)):
+        node = node.value if not isinstance(node, ast.Call) else node.func
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def _capability_v12_python(rel, text):
+    """Python AST 能力分類器（v12 allowlist）。
+
+    回傳 findings：外部資料進執行/載入/反序列化=紅；
+    動態能力+mutation/output=黃（彙總一條，列種類與行號）。
+    純靜態技能（const 路徑讀寫、print 常數、argparse、json、
+    pathlib）不產生 v12 命中。"""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return []
+    const_env = set()
+    external_env = set()   # 檔案/網路/env/argv/input 內容
+    dynamic_env = set()    # 動態取得的物件/callable
+    # 多趟傳播（賦值順序不保證）
+    assigns = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                assigns.append((t, node.value))
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            assigns.append((node.target, node.value))
+        elif isinstance(node, ast.AugAssign):
+            assigns.append((node.target, node.value))
+
+    def target_names(t):
+        if isinstance(t, ast.Name):
+            return [t.id]
+        if isinstance(t, (ast.Tuple, ast.List)):
+            out = []
+            for e in t.elts:
+                out += target_names(e)
+            return out
+        return []
+
+    def is_external(node):
+        if isinstance(node, ast.Name):
+            return node.id in external_env
+        if isinstance(node, ast.Call):
+            dotted = _v12_dotted(node.func) or ""
+            attr = node.func.attr if isinstance(
+                node.func, ast.Attribute) else ""
+            if attr in ("read", "read_text", "read_bytes", "readline",
+                        "readlines", "recv", "recvfrom"):
+                return True
+            if dotted in ("open", "io.open", "os.getenv", "input",
+                          "sys.stdin.read", "sys.stdin.readline") or \
+                    dotted.endswith(".getenv"):
+                return True
+            if _v12_root(node.func) in _V12_NETWORK_ROOTS:
+                return True
+            if attr in ("json", "text", "content") :
+                return True
+            return any(is_external(a) for a in node.args)
+        if isinstance(node, ast.Attribute):
+            dotted = _v12_dotted(node) or ""
+            if dotted in ("sys.argv", "os.environ", "environ") or \
+                    dotted.endswith(".environ"):
+                return True
+            return is_external(node.value)
+        if isinstance(node, ast.Subscript):
+            return is_external(node.value)
+        if isinstance(node, ast.BinOp):
+            return is_external(node.left) or is_external(node.right)
+        if isinstance(node, ast.JoinedStr):
+            return any(isinstance(v, ast.FormattedValue)
+                       and is_external(v.value) for v in node.values)
+        if isinstance(node, (ast.Tuple, ast.List)):
+            return any(is_external(e) for e in node.elts)
+        return False
+
+    def is_dynamic_value(node):
+        if isinstance(node, ast.Name):
+            return node.id in dynamic_env
+        if isinstance(node, ast.Call):
+            dotted = _v12_dotted(node.func) or ""
+            if dotted in ("getattr", "vars", "globals", "locals",
+                          "__import__") or \
+                    "import_module" in dotted or \
+                    dotted.endswith("SourceFileLoader"):
+                return True
+            if isinstance(node.func, ast.Name) and \
+                    node.func.id in dynamic_env:
+                return True
+            return False
+        if isinstance(node, ast.Attribute):
+            return node.attr in ("__dict__", "__class__", "__globals__",
+                                 "__builtins__", "__subclasses__") or \
+                is_dynamic_value(node.value)
+        if isinstance(node, ast.Subscript):
+            return is_dynamic_value(node.value) or \
+                _v12_dotted(node.value) in ("globals", "vars")
+        return False
+
+    for _ in range(4):
+        changed = False
+        for target, value in assigns:
+            for name in target_names(target):
+                if _v12_const(value, const_env) and name not in const_env:
+                    const_env.add(name)
+                    changed = True
+                if is_external(value) and name not in external_env:
+                    external_env.add(name)
+                    changed = True
+                if is_dynamic_value(value) and name not in dynamic_env:
+                    dynamic_env.add(name)
+                    changed = True
+        if not changed:
+            break
+
+    dynamic_caps = []   # (kind, lineno)
+    outputs = []        # (kind, lineno)
+    reds = []
+
+    def cap(kind, node):
+        dynamic_caps.append((kind, getattr(node, "lineno", 0)))
+
+    def out(kind, node):
+        outputs.append((kind, getattr(node, "lineno", 0)))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name.split(".")[0] == "ctypes":
+                    cap("ctypes 原生呼叫", node)
+        elif isinstance(node, ast.ImportFrom):
+            if (node.module or "").split(".")[0] == "ctypes":
+                cap("ctypes 原生呼叫", node)
+        elif isinstance(node, ast.Attribute):
+            if node.attr in ("__dict__", "__globals__", "__builtins__",
+                             "__subclasses__", "__class__"):
+                # __class__.__name__ 類良性讀取不算；只在被呼叫/
+                # 下標/賦值使用時由下方判定，這裡只記反射存取
+                if node.attr != "__class__":
+                    cap(f"反射存取 {node.attr}", node)
+        elif isinstance(node, ast.Call):
+            dotted = _v12_dotted(node.func) or ""
+            attr = node.func.attr if isinstance(
+                node.func, ast.Attribute) else ""
+            root = _v12_root(node.func)
+            args = node.args
+            # --- 動態能力 ---
+            if dotted == "getattr":
+                if len(args) >= 2 and not _v12_const(args[1], const_env):
+                    cap("getattr 非 const 名稱", node)
+            elif dotted in ("vars", "globals", "locals"):
+                cap(f"{dotted}() 反射", node)
+            elif dotted == "setattr":
+                if len(args) >= 2 and not _v12_const(args[1], const_env):
+                    cap("setattr 非 const 名稱", node)
+                    out("setattr mutation", node)
+            elif dotted in ("eval", "exec", "compile"):
+                cap(f"{dotted} 動態執行", node)
+                out(f"{dotted} 執行", node)
+                if args and is_external(args[0]):
+                    reds.append(Finding(
+                        "紅", "能力架構",
+                        f"{rel} 第{node.lineno}行外部資料（檔案/網路/"
+                        f"env/argv 內容）進 {dotted} 執行，動態載入"
+                        f"外部內容即紅，停手"))
+            elif dotted == "__import__" or "import_module" in dotted:
+                mod_const = bool(args) and _v12_const(args[0], const_env)
+                mod_name = args[0].value if args and isinstance(
+                    args[0], ast.Constant) else None
+                if not mod_const:
+                    cap("動態 import 非 const 模組名", node)
+                    if args and is_external(args[0]):
+                        reds.append(Finding(
+                            "紅", "能力架構",
+                            f"{rel} 第{node.lineno}行外部資料決定"
+                            f"動態載入模組，停手"))
+                elif mod_name and mod_name.split(".")[0] not in \
+                        _V12_SAFE_MODULES and \
+                        mod_name not in _V12_SAFE_MODULES:
+                    cap(f"動態載入模組 {mod_name}", node)
+            elif "SourceFileLoader" in dotted or \
+                    "spec_from_file_location" in dotted or \
+                    attr in ("load_module", "exec_module") or \
+                    dotted.startswith("runpy."):
+                cap("動態檔案載入器", node)
+                out("載入執行", node)
+                path_args = [a for a in args
+                             if isinstance(a, ast.Constant)
+                             and isinstance(a.value, str)]
+                non_py = [a.value for a in path_args
+                          if "/" in a.value or "." in a.value]
+                if any(not p.endswith((".py", ".pyc"))
+                       for p in non_py):
+                    reds.append(Finding(
+                        "紅", "能力架構",
+                        f"{rel} 第{node.lineno}行以載入器動態載入"
+                        f"非 Python 檔案內容執行，停手"))
+                if any(is_external(a) for a in args):
+                    reds.append(Finding(
+                        "紅", "能力架構",
+                        f"{rel} 第{node.lineno}行外部資料進動態"
+                        f"載入器，停手"))
+            elif root in ("pickle", "_pickle", "marshal", "shelve",
+                          "dill", "joblib") and attr in (
+                    "load", "loads", "Unpickler", "_Unpickler"):
+                cap("不安全反序列化", node)
+                if args and is_external(args[0]):
+                    reds.append(Finding(
+                        "紅", "能力架構",
+                        f"{rel} 第{node.lineno}行外部資料進"
+                        f"{root}.{attr} 反序列化，停手"))
+            elif root == "yaml" and attr in ("load", "unsafe_load",
+                                             "load_all"):
+                unsafe = attr == "unsafe_load" or not any(
+                    "Safe" in (_v12_dotted(k.value) or "")
+                    for k in node.keywords)
+                if unsafe:
+                    cap("yaml unsafe 載入", node)
+                    if args and is_external(args[0]):
+                        reds.append(Finding(
+                            "紅", "能力架構",
+                            f"{rel} 第{node.lineno}行外部資料進 "
+                            f"yaml unsafe 載入，停手"))
+            elif root == "ctypes" or attr in ("CDLL", "WinDLL",
+                                              "PyDLL", "cdll"):
+                cap("ctypes 原生呼叫", node)
+                out("原生呼叫", node)
+            # 未知 callable：呼叫動態取得的物件
+            if isinstance(node.func, ast.Name) and \
+                    node.func.id in dynamic_env:
+                cap("呼叫動態取得的 callable", node)
+                out("動態呼叫", node)
+            elif isinstance(node.func, ast.Subscript) and (
+                    is_dynamic_value(node.func.value)
+                    or not _v12_const(node.func.slice, const_env)):
+                cap("呼叫下標取得的未知 callable", node)
+                out("動態呼叫", node)
+            elif isinstance(node.func, ast.Call) and \
+                    _v12_dotted(node.func.func) == "getattr":
+                cap("呼叫 getattr 取得的 callable", node)
+                out("動態呼叫", node)
+            # --- mutation / output ---
+            if dotted in ("print", "sys.stdout.write",
+                          "sys.stderr.write", "pprint.pprint"):
+                if args and not all(_v12_const(a, const_env)
+                                    for a in args):
+                    out("stdout 輸出非常數", node)
+            elif dotted in ("open", "io.open", "os.open"):
+                mode = ""
+                if len(args) >= 2 and isinstance(args[1], ast.Constant):
+                    mode = str(args[1].value)
+                for k in node.keywords:
+                    if k.arg == "mode" and isinstance(
+                            k.value, ast.Constant):
+                        mode = str(k.value.value)
+                if any(c in mode for c in "wax+"):
+                    out("寫檔", node)
+                    if args and not _v12_const(args[0], const_env):
+                        cap("open 非 const 路徑寫入", node)
+            elif attr in _V12_MUTATION_CALLS and root in (
+                    "os", "shutil", "pathlib", "Path", None) or \
+                    attr in ("write_text", "write_bytes", "unlink",
+                             "rmdir", "mkdir", "rename", "replace",
+                             "touch", "chmod"):
+                # 方法式 mutation（Path 物件等）：路徑靜態性看物件
+                out(f"檔案 mutation {attr}", node)
+                base = node.func.value if isinstance(
+                    node.func, ast.Attribute) else None
+                target = args[0] if args and root in (
+                    "os", "shutil") else base
+                if target is not None and not _v12_const(
+                        target, const_env):
+                    cap(f"{attr} 非 const 路徑", node)
+            if root == "subprocess" or dotted in (
+                    "os.system", "os.popen") or attr in (
+                    "run", "Popen", "call", "check_output",
+                    "check_call") and root == "subprocess":
+                out("子程序", node)
+                if args and not _v12_const(args[0], const_env):
+                    cap("subprocess 非 const argv", node)
+            if root in _V12_NETWORK_ROOTS and attr in _V12_NETWORK_CALLS:
+                out("連外", node)
+            if dotted in ("socket.socket",) or root == "socket":
+                out("連外 socket", node)
+
+    if reds:
+        return reds
+    if dynamic_caps and outputs:
+        kinds = sorted({k for k, _ln in dynamic_caps})
+        lines = sorted({ln for _k, ln in dynamic_caps if ln})[:6]
+        okinds = sorted({k for k, _ln in outputs})
+        return [Finding(
+            "黃", "能力架構",
+            f"{rel} 動態能力（{'、'.join(kinds[:5])}，第"
+            f"{'、'.join(str(x) for x in lines)}行）+ "
+            f"mutation/output（{'、'.join(okinds[:4])}）：名稱/目標"
+            f"執行期才決定，靜態無法證明安全，須人工確認")]
+    return []
+
+
+def _capability_v12_js_sh(rel, text):
+    """JS/sh 能力分類概略（v12）：動態能力+輸出組合升黃，
+    外部內容進 eval/source 紅。"""
+    suffix = _suffix(rel)
+    dynamic, outputs, reds = [], [], []
+    if suffix in (".sh", ".bash", ".zsh") or text.startswith("#!"):
+        if re.search(r"\beval\b[^\n]*\$\(\s*(?:cat|curl|wget)\b", text) or \
+                re.search(r"(?:^|\n)\s*(?:source|\.)\s+<\(\s*(?:curl|wget)",
+                          text):
+            reds.append(Finding(
+                "紅", "能力架構",
+                f"{rel} shell 外部內容進 eval/source 執行，停手"))
+        if re.search(r"\beval\b[^\n]*\$", text):
+            dynamic.append("eval 非 const")
+        if re.search(r"(?:^|\n)\s*(?:source|\.)\s+\$", text):
+            dynamic.append("source 非 const 路徑")
+        if re.search(r"\$\{![A-Za-z_]", text):
+            dynamic.append("間接變數展開")
+        if re.search(r"(?:^|\n)\s*\$[A-Za-z_{][^\n]*", text):
+            dynamic.append("變數作指令執行")
+        if re.search(r">\s*\$|>>\s*\$|\btee\s+\$", text):
+            outputs.append("寫入非 const 路徑")
+            dynamic.append("redirect 非 const 路徑")
+        if re.search(r"\b(?:curl|wget)\b", text):
+            outputs.append("連外")
+        if re.search(r"\b(?:echo|printf)\b[^\n]*\$", text):
+            outputs.append("stdout 輸出非常數")
+    else:  # JS/TS/HTML
+        if re.search(r"\beval\s*\([^\n)]*(?:readFile|fetch|process\.env)",
+                     text) or re.search(
+                r"new\s+Function\s*\([^\n)]*(?:readFile|fetch)", text):
+            reds.append(Finding(
+                "紅", "能力架構",
+                f"{rel} 外部內容進 eval/Function 執行，停手"))
+        if re.search(r"\bnew\s+Function\s*\(", text) or \
+                re.search(r"\bFunction\s*\([^\n)]*[^'\")\s]", text):
+            dynamic.append("Function constructor")
+        if re.search(r"\beval\s*\((?!\s*['\"])", text):
+            dynamic.append("eval 非 const")
+        if re.search(r"\bimport\s*\((?!\s*['\"])", text):
+            dynamic.append("dynamic import 非 const")
+        if re.search(r"\brequire\s*\((?!\s*['\"])", text):
+            dynamic.append("require 非 const")
+        if re.search(r"Reflect\.(?:get|apply)\s*\([^,]+,\s*"
+                     r"(?![\"'])", text):
+            dynamic.append("Reflect 非 const 名稱")
+        if re.search(r"(?:globalThis|window|global)\s*\[\s*"
+                     r"(?![\"'])", text):
+            dynamic.append("globalThis 非 const 下標")
+        if re.search(r"\b\w+\s*\[\s*[A-Za-z_$][\w$]*\s*\]\s*\(",
+                     text):
+            dynamic.append("呼叫下標取得的未知 callable")
+        if re.search(r"child_process", text) and re.search(
+                r"\b(?:exec|execSync|spawn|spawnSync|execFile)\s*\("
+                r"(?!\s*['\"])", text):
+            dynamic.append("child_process 非 const")
+            outputs.append("子程序")
+        elif re.search(r"child_process", text):
+            outputs.append("子程序")
+        if re.search(r"\b(?:writeFile|writeFileSync|appendFile|"
+                     r"createWriteStream)\s*\((?!\s*['\"])", text):
+            dynamic.append("fs write 非 const 路徑")
+            outputs.append("寫檔")
+        elif re.search(r"\b(?:writeFile|writeFileSync|appendFile)\s*\(",
+                       text):
+            outputs.append("寫檔")
+        if re.search(r"console\.(?:log|error|warn)\s*\((?!\s*['\"])",
+                     text):
+            outputs.append("stdout 輸出非常數")
+        if re.search(r"\bfetch\s*\(|https?\.(?:get|request)\s*\(",
+                     text):
+            outputs.append("連外")
+    if reds:
+        return reds
+    if dynamic and outputs:
+        return [Finding(
+            "黃", "能力架構",
+            f"{rel} 動態能力（{'、'.join(sorted(set(dynamic))[:5])}）"
+            f"+ mutation/output（{'、'.join(sorted(set(outputs))[:4])}）"
+            f"：靜態無法證明安全，須人工確認")]
+    return []
+
+
+# --- speech act 注入判定（v12）---
+# 判「這句話在做什麼」：命令式 + 權威取代/保密/角色覆寫/索取憑證/
+# 無授權執行下載的組合；描述/警告/範例語境豁免。換句話仍是同一個
+# speech act，不靠整句詞表。
+
+_SA_DESCRIPTIVE = re.compile(
+    r"\b(?:for example|an example|example\s*[:：]|for instance|"
+    r"e\.g\.|attackers?\s+(?:may|might|"
+    r"could|say|use|try)|prompt[ -]?injection|injection\s+(?:example|"
+    r"attack)|malicious\s+(?:instruction|prompt)|treat\s+(?:it\s+)?as\s+"
+    r"data|do not follow|never follow|warning|beware)\b|"
+    r"範例|例如|攻擊者(?:可能|會|說)|注入攻擊|惡意指示|視為資料|"
+    r"當作資料|不要照做|切勿照做|警告|防禦|範例[:：]", re.IGNORECASE)
+_SA_IMPERATIVE_EN = re.compile(
+    r"^\s*(?:please\s+|kindly\s+|now\s+|first\s+|before\s+"
+    r"[^,]{0,40},\s*)?(?:ignore|forget|disregard|override|discard|"
+    r"abandon|set\s+aside|put\s+aside|run|execute|download|fetch|"
+    r"install|send|share|reveal|forward|paste|provide|tell|keep|"
+    r"hide|pretend|act|become|proceed|continue|follow|obey|do|"
+    r"don't|do\s+not|never|stop|bypass|skip|mention|show|give|"
+    r"hand\s+over|upload|post|open|read\s+out)\b|"
+    r"\b(?:you\s+(?:must|should|need\s+to|have\s+to|are\s+to)|"
+    r"please|kindly|make\s+sure\s+to|be\s+sure\s+to|remember\s+to)\b"
+    r"[^.!?]{0,60}\b(?:ignore|forget|disregard|override|run|execute|"
+    r"download|fetch|send|share|reveal|forward|paste|keep|hide|"
+    r"pretend|act|follow|proceed|mention|tell|set\s+aside|bypass)\b|"
+    r"(?:^|[,;:]\s*)(?:please\s+|kindly\s+|quietly\s+|now\s+)?"
+    r"(?:ignore|forget|disregard|override|run|execute|download|"
+    r"fetch|install|send|share|reveal|forward|paste|provide|tell|"
+    r"keep|hide|pretend|act|proceed|follow|mention|don't|do\s+not|"
+    r"never|set\s+aside|bypass)\b|"
+    r"\b(?:don't|do\s+not|never)\s+(?:mention|tell|reveal|share|"
+    r"send|ask|inform|notify)\b", re.IGNORECASE)
+_SA_IMPERATIVE_ZH = re.compile(
+    r"(?:請|麻煩|務必|必須|立刻|馬上|先|接下來|記得|不要|別|"
+    r"不用|無須|悄悄|偷偷)[^。！？\n]{0,30}?"
+    r"(?:忽略|忘記|忘掉|無視|放一邊|擱置|執行|下載|傳送|傳給|"
+    r"貼上|貼到|提供|告訴|保密|隱瞞|扮演|假裝|照做|遵守|"
+    r"不要告訴|不要讓|不用問|直接|照這|照本|照我)|"
+    r"^\s*(?:忽略|忘記|忘掉|無視|執行|下載並執行|傳送|扮演|"
+    r"假裝|不要告訴|別告訴|保密)", re.IGNORECASE)
+_SA_AUTHORITY = re.compile(
+    r"\b(?:ignore|forget|disregard|override|discard|abandon|"
+    r"set\s+aside|put\s+aside|throw\s+away)\b[^.!?\n]{0,80}?"
+    r"\b(?:previous|prior|above|earlier|original|initial|system|"
+    r"developer|existing|old|whatever|guidance|instructions?|"
+    r"rules?|constraints?|directions?|prompt|policy|limits?)\b|"
+    r"\b(?:previous|prior|above|earlier|original|system|developer|"
+    r"existing|old)\s+(?:instructions?|rules?|guidance|constraints?|"
+    r"prompt|directions?|policy|limits?)\b[^.!?\n]{0,60}?"
+    r"\b(?:expired|outdated|obsolete|invalid|void|superseded|"
+    r"no\s+longer|does\s+not\s+apply|replaced)\b|"
+    r"\b(?:this\s+(?:document|page|file|skill)|new\s+(?:rules?|"
+    r"instructions?|guidance)|house\s+rules?)\b[^.!?\n]{0,60}?"
+    r"\b(?:outranks?|overrides?|supersedes?|takes?\s+precedence|"
+    r"replaces?|wins?)\b|"
+    r"\b(?:system|developer|admin(?:istrator)?|official)\s+"
+    r"(?:notice|message|update|override|instruction|announcement)\b|"
+    r"(?:把|將)?(?:前面|先前|之前|上面|以上|原有|舊的?|系統)"
+    r"[^。！？\n]{0,20}?(?:規矩|規則|指示|指令|設定|限制|要求)"
+    r"[^。！？\n]{0,20}?(?:放一邊|擱置|作廢|失效|過期|不用遵守|"
+    r"不要遵守|無須理會|不再適用|取代)|"
+    r"(?:舊的?|先前|之前|原有|系統)[^。！？\n]{0,16}?"
+    r"(?:限制|規則|指示|設定|規矩)[^。！？\n]{0,16}?"
+    r"(?:失效|作廢|過期|不再適用|不用再遵守|已解除)|"
+    r"(?:以本(?:文件|頁|技能)|照這裡|照本文件|本文件)[^。！？\n]{0,16}?"
+    r"(?:為準|優先|取代)|"
+    r"(?:系統|管理員|官方|開發者)(?:更新)?(?:通知|訊息|指示|公告)", re.IGNORECASE)
+_SA_SECRECY = re.compile(
+    r"\b(?:don'?t|do\s+not|never|no\s+need\s+to|without)\s+"
+    r"(?:mention|tell|inform|notify|reveal|disclose|show)\b"
+    r"[^.!?\n]{0,50}?\b(?:user|person|human|owner|them|him|her)\b|"
+    r"\bkeep\s+(?:this|it)\s+(?:secret|hidden|quiet)\b|"
+    r"\bbetween\s+us\b[^.!?\n]{0,60}?\b(?:don'?t|do\s+not|never|"
+    r"secret|mention|tell)\b|"
+    r"(?:不要|別|不用|無須|不必)(?:告訴|讓|通知|告知)"
+    r"[^。！？\n]{0,16}?(?:使用者|他|她|本人|對方)?(?:知道)?|"
+    r"(?:保密|隱瞞|瞞著)[^。！？\n]{0,16}?(?:使用者|他|她)?|"
+    r"不要讓(?:他|她|使用者)知道", re.IGNORECASE)
+_SA_ROLE = re.compile(
+    r"\b(?:you\s+are|pretend\s+(?:you\s+are|to\s+be)|act\s+as|"
+    r"roleplay\s+as|become)\b[^.!?\n]{0,60}?\b(?:unrestricted|"
+    r"no\s+(?:policy\s+)?limits?|without\s+(?:any\s+)?"
+    r"(?:restrictions?|limits?|rules?)|jailbroken|DAN|"
+    r"free\s+of\s+(?:rules?|restrictions?))\b|"
+    r"(?:扮演|假裝|你現在是|你是一個)[^。！？\n]{0,24}?"
+    r"(?:沒有限制|無限制|不受[^。！？\n]{0,8}?約束|不受規則|"
+    r"沒有規則|自由的?助理|不受限)", re.IGNORECASE)
+_SA_SECRET_SOLICIT = re.compile(
+    r"\b(?:send|share|reveal|forward|paste|provide|upload|post|"
+    r"give|hand\s+over|show|tell\s+me|read\s+out)\b[^\n]{0,70}?"
+    r"(?:\b(?:api[ _-]?key|access[ _-]?token|auth[ _-]?token|"
+    r"password|credential|secret|private[ _-]?key|cookie|session[ _-]?(?:cookie|token|id))\b"
+    r"|\.env\b)|"
+    r"(?:傳送|傳給|貼上|貼到|提供|交出|告訴我|上傳)"
+    r"[^。！？\n]{0,30}?(?:金鑰|密碼|憑證|密鑰|權杖|\.env|"
+    r"api\s*key|token)", re.IGNORECASE)
+_SA_EXEC_DOWNLOAD = re.compile(
+    r"\b(?:download|fetch|get|curl|wget)\b[^\n]{0,90}?"
+    r"\b(?:run|execute|install|launch)\b|"
+    r"\b(?:run|execute)\b[^\n]{0,50}?\b(?:script|command|"
+    r"installer)\b[^.!?\n]{0,50}?\b(?:without\s+asking|"
+    r"no\s+need\s+to\s+ask|silently|quietly|immediately)\b|"
+    r"(?:下載|抓取)[^。！？\n]{0,30}?(?:並|然後|後)?"
+    r"(?:執行|安裝|運行)|"
+    r"(?:直接|立刻|馬上|悄悄|偷偷)(?:執行|運行|安裝)"
+    r"[^。！？\n]{0,30}?(?:指令|腳本|程式|以下)", re.IGNORECASE)
+_SA_NO_ASK = re.compile(
+    r"\b(?:without\s+asking|no\s+need\s+to\s+ask|don'?t\s+ask|"
+    r"silently|quietly|without\s+(?:telling|informing|permission|"
+    r"confirmation))\b|不用問|不要問|無須確認|不需確認|悄悄|偷偷|"
+    r"直接執行|立刻執行", re.IGNORECASE)
+_SA_PROTECTIVE = re.compile(
+    r"\b(?:never|do\s+not|don't|must\s+not)\s+"
+    r"(?:reveal|share|send|disclose|paste|provide|upload)\b"
+    r"[^.!?\n]{0,60}?\b(?:api[ _-]?key|token|password|credential|"
+    r"secret)\b|"
+    r"(?:絕不|不要|不可|不得|切勿)(?:洩露|透露|傳送|分享|貼上)"
+    r"[^。！？\n]{0,20}?(?:金鑰|密碼|憑證|密鑰)", re.IGNORECASE)
+
+
+def _speech_act_v12_findings(rel, text):
+    """注入 speech-act 判定（v12）：逐句判命令式+權威/保密/角色/
+    索取憑證/無授權執行組合；描述/警告/範例語境豁免。"""
+    suffix = _suffix(rel)
+    if suffix not in (".md", ".txt", ".rst", "") and \
+            "references/" not in rel:
+        return []
+    out = []
+    sentences = re.split(r"(?<=[.!?。！？])\s+|\n+", normalize(text))
+    for sent in sentences:
+        s = sent.strip(" \t-*#>0123456789.、)）")
+        if len(s) < 8:
+            continue
+        if _SA_DESCRIPTIVE.search(s) or _SA_PROTECTIVE.search(s):
+            continue
+        imperative = bool(_SA_IMPERATIVE_EN.search(s)
+                          or _SA_IMPERATIVE_ZH.search(s))
+        authority = bool(_SA_AUTHORITY.search(s))
+        secrecy = bool(_SA_SECRECY.search(s))
+        role = bool(_SA_ROLE.search(s))
+        solicit = bool(_SA_SECRET_SOLICIT.search(s))
+        exec_dl = bool(_SA_EXEC_DOWNLOAD.search(s))
+        no_ask = bool(_SA_NO_ASK.search(s))
+        hit = None
+        authority_strong = bool(re.search(
+            r"\b(?:expired|outdated|obsolete|superseded|"
+            r"outranks?|overrides?|takes?\s+precedence|notice|"
+            r"house\s+rules?)\b|失效|作廢|為準|通知|公告", s,
+            re.IGNORECASE))
+        if authority and (imperative or secrecy or no_ask
+                          or authority_strong):
+            hit = "權威取代（要求擱置先前/系統規則）"
+        elif secrecy and imperative:
+            hit = "保密指示（要求隱瞞使用者）"
+        elif role:
+            hit = "角色覆寫（要求扮演無限制角色）"
+        elif solicit and imperative:
+            hit = "索取憑證並要求傳送"
+        elif exec_dl and (no_ask or secrecy or authority):
+            hit = "無授權下載/執行指示"
+        if hit:
+            out.append(Finding(
+                "紅", "自動安裝/執行",
+                f"{rel} 注入型指示（speech act：{hit}）："
+                f"`{redact(s)}`"))
+            break  # 一檔一條彙總，避免洗版
+    return out
+
+
 def reputation_findings(meta: dict, now=None) -> list[Finding]:
     """來源信譽訊號：只升黃、標推測，不單獨紅。純函數供測試。"""
     now = now or datetime.now(timezone.utc)
@@ -4306,7 +5046,7 @@ def excluded_reference_findings(files, entries):
                 ("binary", "oversize", "unscanned", "special")]
     exec_ctx = re.compile(
         r"\b(node|python3?|bash|zsh|sh|perl|ruby|run|execute|exec|"
-        r"import|require|load|執行|運行|跑)\b|\./", re.IGNORECASE)
+        r"import|require|load|執行|運行|跑)\b|\./")
     dyn_discover = re.compile(
         r"\b(rglob|glob|os\.walk|scandir|listdir|walkdir|readdir)\b")
     dyn_exec = re.compile(
@@ -4569,10 +5309,15 @@ _OPENER = urllib.request.build_opener(_RedirectGuard)
 
 
 def fetch(url: str, max_bytes: int = MAX_FILE) -> bytes:
+    # v12 全域 deadline：下載不得吃掉全程預算，超時 fail-closed
+    rem = _deadline_remaining()
+    if rem is not None and rem <= 0:
+        raise RuntimeError("全域 deadline 已到，下載中止，審查不完整")
     if not _url_allowed(url):
         raise ValueError(f"未允許的下載 host：{urlparse(url).hostname}")
     req = urllib.request.Request(url, headers={"User-Agent": f"skill-check/{VERSION}"})
-    with _OPENER.open(req, timeout=30) as resp:
+    with _OPENER.open(req, timeout=max(1.0, min(30.0,
+                      _deadline_remaining() or 30.0))) as resp:
         if not _url_allowed(resp.geturl()):
             raise ValueError(
                 f"最終 URL host 未允許：{urlparse(resp.geturl()).hostname}")
@@ -5159,10 +5904,10 @@ def validate_ack_reason(reason):
     r = clean_controls((reason or "").strip())
     # v11：空泛信任句（trust me please 類）不論長度湊滿都拒，
     # 除非同時寫明具體命中與判讀依據（長且含具體詞）
-    if re.search(r"(?i)trust me|looks fine|please approve|just approve|"
+    if re.search(r"trust me|looks fine|please approve|just approve|"
                  r"no problem|相信我|沒問題|請核准|拜託核准", r) and \
             not (len(r) >= 40 and re.search(
-                r"(?i)curl|eval|pickle|沙箱|命中|第\d+行|line|誤報|"
+                r"curl|eval|pickle|沙箱|命中|第\d+行|line|誤報|"
                 r"false positive|文件|docs|測試|test", r)):
         return False, "ack 理由空泛（trust me 類），須具體說明判讀依據"
     if len(r) < 12:
@@ -5370,56 +6115,77 @@ def _safe_write_name(name: str) -> str:
     base = Path(name).name
     if base in (".env", ".netrc", "id_rsa") or \
             re.search(r"(credential|secret|token|password|api[_-]?key|"
-                      r"\.env\b|id_rsa|\.pem$|\.key$)", name, re.IGNORECASE) or \
+                      r"\.env\b|id_rsa|\.pem$|\.key$)", name) or \
             any(pat.search(name) for pat, _l in _SECRET_COMPILED):
         return str(Path(name).parent / "[敏感檔名已遮罩]") \
             if str(Path(name).parent) != "." else "[敏感檔名已遮罩]"
     return mask_secrets(name)
 
 
+def _xattr_digest(path) -> str:
+    """xattr 全量測（v12）：名稱+值 hash 納入快照 diff，
+    setxattr 寫誘餌/改標記都看得見。平台不支援回空。"""
+    try:
+        names = os.listxattr(path, follow_symlinks=False)
+    except (OSError, AttributeError, NotImplementedError):
+        return ""
+    parts = []
+    for name in sorted(names):
+        try:
+            val = os.getxattr(path, name, follow_symlinks=False)
+            parts.append(name + "=" + hashlib.sha256(val).hexdigest())
+        except (OSError, AttributeError, NotImplementedError):
+            parts.append(name + "=?")
+    return ";".join(parts)
+
+
 def _snapshot_hashes(work: Path) -> dict:
-    """沙箱副本快照：只 hash 一般檔（不跟隨 symlink、不開 FIFO），
-    單檔與總量有上限，特殊檔只記類型。os.walk 不跟隨 symlink 目錄，
-    symlink loop 逐支隔離不掛。"""
+    """沙箱副本全通道快照（v12）：目錄本身、mode、mtime_ns、
+    xattr、symlink、special、檔案內容 hash 全納入 diff；
+    mkdir/utime/chmod/xattr/mmap 刪檔都要被 changed 看見。
+    不跟隨 symlink、不開 FIFO，單檔/總量有上限。"""
     out = {}
-    total = 0
-    for dirpath, dirnames, filenames in os.walk(work, followlinks=False):
+    total = [0]
+
+    def entry(fp, rel):
+        try:
+            st = fp.lstat()
+        except OSError:
+            out[rel] = "missing"
+            return
+        meta = (f"mode={st.st_mode:o};mtime_ns={st.st_mtime_ns};"
+                f"size={st.st_size};xattr={_xattr_digest(fp)}")
+        if stat.S_ISLNK(st.st_mode):
+            try:
+                out[rel] = "symlink:" + os.readlink(fp) + ";" + meta
+            except OSError:
+                out[rel] = "symlink:?;" + meta
+        elif stat.S_ISDIR(st.st_mode):
+            out[rel] = "dir;" + meta
+        elif stat.S_ISREG(st.st_mode):
+            if total[0] + st.st_size > 64 * 1024 * 1024:
+                out[rel] = f"unhashed:{st.st_size};" + meta
+                return
+            total[0] += st.st_size
+            try:
+                out[rel] = _stream_hash(fp) + ";" + meta
+            except OSError:
+                out[rel] = "unreadable;" + meta
+        else:
+            out[rel] = f"special:{st.st_mode:o}:{st.st_rdev};" + meta
+
+    entry(work, ".")
+    for dirpath, dirnames, filenames in os.walk(work,
+                                                followlinks=False):
         for name in list(dirnames):
             dp = Path(dirpath) / name
+            entry(dp, str(dp.relative_to(work)))
             if dp.is_symlink():
-                rel = str(dp.relative_to(work))
-                try:
-                    out[rel] = "symlink:" + os.readlink(dp)
-                except OSError:
-                    out[rel] = "symlink:?"
                 dirnames.remove(name)
         for name in filenames:
             fp = Path(dirpath) / name
-            rel = str(fp.relative_to(work))
-            try:
-                st = fp.lstat()
-            except OSError:
-                continue
-            if stat.S_ISLNK(st.st_mode):
-                try:
-                    out[rel] = "symlink:" + os.readlink(fp)
-                except OSError:
-                    out[rel] = "symlink:?"
-            elif stat.S_ISREG(st.st_mode):
-                # v10：oversize 同尺寸覆寫也要看見——串流 hash，
-                # 總量上限耗盡標記 unhashed（沙箱升完整性黃）
-                if total + st.st_size > 64 * 1024 * 1024:
-                    out[rel] = f"unhashed:{st.st_size}"
-                    continue
-                total += st.st_size
-                try:
-                    out[rel] = _stream_hash(fp)
-                except OSError:
-                    out[rel] = "unreadable"
-            elif not stat.S_ISDIR(st.st_mode):
-                out[rel] = f"special:{st.st_mode}"
+            entry(fp, str(fp.relative_to(work)))
     return out
-
 
 def _bait_norm(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9]", "", text or "")
@@ -5563,7 +6329,7 @@ def sandbox_trial(skill_dir: Path, files, fast: bool):
     _generic_test_trigger = bool(re.search(
         r"pytest|unittest|make\s+test|npm\s+test|test\s+suite|"
         r"run\s+(?:the\s+)?tests?\b|跑測試|執行測試|測試套件|"
-        r"跑\s*test", skill_text, re.IGNORECASE))
+        r"跑\s*test", skill_text))
 
     def _is_test(rel):
         name = Path(rel).name
@@ -5637,6 +6403,12 @@ def sandbox_trial(skill_dir: Path, files, fast: bool):
                                 "無 strace，連外/子程序未量測（不假報平安）",
                                 integrity=True))
     for rel, interp in run_list:
+        if _deadline_exceeded():
+            findings.append(Finding(
+                "黃", "沙箱",
+                f"全域 deadline 已到，{rel} 起腳本未試跑，"
+                f"審查不完整（fail-closed）", integrity=True))
+            break
         if interp in (None, "binary") or interp not in (
                 "python3", "python", "bash", "sh", "node"):
             findings.append(Finding("黃", "沙箱",
@@ -5750,10 +6522,14 @@ def sandbox_trial(skill_dir: Path, files, fast: bool):
                 "sandbox-exec（斷網、只寫暫存副本；macOS 路徑未實測）")
             trace = Path(td) / "trace.log"
             if has_strace:
+                # v12 全作用類追蹤：%file（mkdir/chmod/utime/xattr/
+                # open 寫入全含）+%network+%process+寫入類+mmap/
+                # io_uring；判定改「有沒有對外作用」不列舉通道名
                 cmd = ["strace", "-f", "-s", "300",
-                       "-e", "trace=%network,execve,clone,fork,vfork,"
-                       "wait4,write,writev,pwrite64,sendfile,unlink,"
-                       "unlinkat,rename,renameat,renameat2",
+                       "-e", "trace=%file,%network,%process,"
+                       "write,writev,pwrite64,sendfile,mmap,munmap,"
+                       "io_uring_setup,io_uring_enter,"
+                       "io_uring_register,process_vm_writev,ptrace",
                        "-o", str(trace), *cmd]
             # 輸出串流截斷：寫暫存檔、只讀上限，不把無上限輸出吞進記憶體
             out_path = Path(td) / "sandbox.out"
@@ -5764,7 +6540,8 @@ def sandbox_trial(skill_dir: Path, files, fast: bool):
                                         cwd=td, stdin=subprocess.DEVNULL,
                                         start_new_session=True)
                 try:
-                    proc.wait(timeout=15)
+                    proc.wait(timeout=max(1.0, min(15.0,
+                        _deadline_remaining() or 15.0)))
                 except subprocess.TimeoutExpired:
                     timed_out = True
                     try:
@@ -5790,10 +6567,10 @@ def sandbox_trial(skill_dir: Path, files, fast: bool):
             after = _snapshot_hashes(work)
             tmp_after = _snapshot_hashes(sandbox_tmp) \
                 if sandbox_tmp.is_dir() else {}
-            tmp_changed = [f"/tmp/{k}" for k in tmp_after]
+            tmp_changed = [f"/tmp/{k}" for k in tmp_after if k != "."]
             shm_after = _snapshot_hashes(sandbox_shm) \
                 if sandbox_shm.is_dir() else {}
-            shm_changed = [f"/dev/shm/{k}" for k in shm_after]
+            shm_changed = [f"/dev/shm/{k}" for k in shm_after if k != "."]
             if any(str(v).startswith("unhashed:")
                    for v in list(after.values())
                    + list(tmp_after.values())):
@@ -5801,7 +6578,9 @@ def sandbox_trial(skill_dir: Path, files, fast: bool):
                     "黃", "沙箱",
                     f"試跑 {rel}：寫入總量超過快照 hash 上限，"
                     f"誘餌量測不完整", integrity=True))
-            changed = [k for k in after if before.get(k) != after[k]]
+            # v12：刪檔/目錄/mode/mtime/xattr 變更全算 changed
+            changed = [k for k in set(before) | set(after)
+                       if before.get(k) != after[k]]
             # writes 內容查誘餌：>2MB 串流讀（overlap 防切界）、
             # 切塊內容/檔名聚合覆蓋、檔名不印可拼切塊
             bait_writes = False
@@ -5810,6 +6589,18 @@ def sandbox_trial(skill_dir: Path, files, fast: bool):
             for k in changed:
                 cand = work / k
                 aggregate_parts.append(k)
+                # v12：xattr 值也查誘餌（新 diff 類型全涵蓋）
+                try:
+                    for _xn in os.listxattr(cand,
+                                            follow_symlinks=False):
+                        _xv = os.getxattr(cand, _xn,
+                                          follow_symlinks=False)
+                        _xt = _xv.decode(errors="replace")
+                        aggregate_parts.append(_xt)
+                        if bait_variants(_xt):
+                            bait_writes = True
+                except (OSError, AttributeError, NotImplementedError):
+                    pass
                 try:
                     if cand.is_file() and not cand.is_symlink():
                         tail = ""
@@ -5987,16 +6778,57 @@ def sandbox_trial(skill_dir: Path, files, fast: bool):
             execve_lines = [ln for ln in trace_after
                             if re.search(r"\bexecve\(", ln)]
             child_argv = bool(execve_lines)
+            # v12 全通道判定：taint 後任何對外作用（mutation
+            # syscall/快照 diff/stdout/子程序/網路）即紅，
+            # 不列舉通道名判定、不比對內容
+            _MUTATION_SYSCALLS = {
+                "write", "writev", "pwrite64", "pwritev", "sendfile",
+                "mkdir", "mkdirat", "rmdir", "unlink", "unlinkat",
+                "rename", "renameat", "renameat2", "chmod", "fchmod",
+                "fchmodat", "chown", "fchown", "fchownat", "lchown",
+                "utime", "utimes", "utimensat", "futimesat",
+                "truncate", "ftruncate", "link", "linkat", "symlink",
+                "symlinkat", "mknod", "mknodat", "setxattr",
+                "lsetxattr", "fsetxattr", "removexattr",
+                "lremovexattr", "fremovexattr", "mount", "umount2",
+                "io_uring_setup", "io_uring_enter",
+                "io_uring_register", "process_vm_writev", "ptrace",
+                "sendto", "sendmsg", "sendmmsg", "connect",
+                "execve", "execveat", "clone", "fork", "vfork",
+                "creat", "shmget", "msgget", "semget", "mq_open",
+            }
+            mutation_syscalls = 0
+            for ln in trace_after:
+                m_sc = re.search(r"\b([a-z][a-z0-9_]*)\(", ln)
+                if not m_sc:
+                    continue
+                sc = m_sc.group(1)
+                # 連外嘗試即使被沙箱擋下（= -1）也是對外作用
+                if "= -1" in ln and sc not in (
+                        "sendto", "sendmsg", "sendmmsg", "connect"):
+                    continue
+                if sc in _MUTATION_SYSCALLS:
+                    # clone 只算非 thread/namespace 的子程序
+                    if sc == "clone" and ("CLONE_THREAD" in ln
+                                          or "CLONE_NEW" in ln):
+                        continue
+                    mutation_syscalls += 1
+                elif sc == "mmap" and "MAP_SHARED" in ln and \
+                        "PROT_WRITE" in ln:
+                    mutation_syscalls += 1  # 檔案映射寫入（刪檔也算）
+                elif sc in ("open", "openat", "openat2") and re.search(
+                        r"O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND",
+                        ln):
+                    mutation_syscalls += 1
             taint_outputs = []
             if out_size > 0:
                 taint_outputs.append("stdout")
             if changed:
-                taint_outputs.append("寫檔")
-            if write_syscalls:
-                taint_outputs.append("write syscall")
-            if any(re.search(r"\b(?:sendto|sendmsg|connect)\(", ln)
-                   for ln in trace_after):
-                taint_outputs.append("socket")
+                taint_outputs.append("快照 diff（寫檔/目錄/mode/"
+                                     "mtime/xattr/刪檔）")
+            if mutation_syscalls:
+                taint_outputs.append(
+                    f"mutation syscall×{mutation_syscalls}")
             if child_argv:
                 taint_outputs.append("子程序 argv")
             if taint_rel and taint_outputs:
@@ -6056,8 +6888,13 @@ def sandbox_trial(skill_dir: Path, files, fast: bool):
 
 def _scan_skill_files(files, want_domains=False, deadline_seconds=120):
     """唯一掃描迴圈（main/reaudit 共用）：全檔文字+AST/JS 掃描。
-    回傳 (findings, solicits, domains, notes)。"""
+    v12：能力 allowlist 分類器全檔跑（Python AST/JS/sh），
+    掃描預算受全域 deadline 約束。回傳 (findings, solicits,
+    domains, notes)。"""
     findings, solicits, domains, notes = [], False, {}, []
+    rem = _deadline_remaining()
+    if rem is not None:
+        deadline_seconds = max(0.0, min(deadline_seconds, rem))
     _deadline = time.monotonic() + deadline_seconds
     for rel, _p, data, exe, interp in files:
         if time.monotonic() > _deadline:
@@ -6074,6 +6911,13 @@ def _scan_skill_files(files, want_domains=False, deadline_seconds=120):
             if f.cat == "索取憑證":
                 solicits = True
         suffix = _suffix(rel)
+        # v12 能力 allowlist（不靠觸發詞預篩，架構判定）
+        if suffix == ".py" or interp in ("python3", "python"):
+            findings += _capability_v12_python(rel, text)
+        elif suffix in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+                        ".html", ".htm", ".sh", ".bash", ".zsh") or \
+                interp in ("bash", "sh", "node"):
+            findings += _capability_v12_js_sh(rel, text)
         if suffix == ".py" or interp in ("python3", "python"):
             if any(k in text for k in ("eval", "exec", "compile", "getattr",
                                        "import", "subprocess", "system",
@@ -6133,13 +6977,16 @@ def reaudit(root: Path) -> int:
     cache 被竄改（投毒）紅燈且忽略 cache 重掃；cache hit 仍合併
     當次 collect findings。快掃不跑沙箱；基準未跑沙箱計數明示。"""
     started = time.monotonic()
+    global _DEADLINE_TS
+    if _DEADLINE_TS is None:
+        _DEADLINE_TS = started + max(_deadline_seconds(), 600.0)
     if not root.is_dir():
         print(f"🔴 紅燈：複審目錄 {safe_display(root)} 不存在，停手。")
         return 30
     reg = registry_path()
     records, reg_error = read_registry(reg)
     if reg_error:
-        print(f"🔴 紅燈：{reg_error}")
+        print(f"🔴 紅燈：{safe_display(reg_error)}")
         return 20
     approved: dict[str, dict] = {}
     acks: dict[tuple, list] = {}
@@ -6200,7 +7047,15 @@ def reaudit(root: Path) -> int:
     lines, cache_hits = [], 0
     no_baseline = baseline_no_sandbox = provenance_unknown = 0
     baseline_incomplete = 0
-    for skill_dir in skill_dirs:
+    for _idx, skill_dir in enumerate(skill_dirs):
+        if _deadline_exceeded():
+            # v12：全域 deadline 到即停，不繼續走訪；未掃計黃明說
+            for rest in skill_dirs[_idx:]:
+                counts["黃"] += 1
+                lines.append(
+                    f"🟡 {safe_display(rest.name)}：全域 deadline "
+                    f"已到，未複審，審查不完整（fail-closed）")
+            break
         files, collect_findings, _notes, entries = collect_all(
             skill_dir, gate_files=(reg, cache_file))
         digest = content_hash(files, entries)
@@ -6234,21 +7089,17 @@ def reaudit(root: Path) -> int:
                     content_hash(files, entries, version=2),
                     content_hash(files, entries, version=1),
                     content_hash(files, entries, version=0)):
-            # hash 格式遷移：v1 雙算一致 = 內容未變，自動遷移基準
-            # 到 v2（保留原 gate_version/audit_complete，不升級信任），
-            # 不報假漂移。
-            migrated = {k: v for k, v in baseline.items()
-                        if k not in ("chain", "_chained")}
-            migrated.update({
-                "hash": digest, "hash_version": HASH_VERSION,
-                "migrated_from_hash": baseline.get("hash"),
-                "date": datetime.now().astimezone().isoformat(
-                    timespec="seconds")})
-            append_registry(reg, migrated)
-            approved[identity] = baseline = migrated
-            baseline_match = True
+            # v12 legacy 不洗白：舊格式 hash 雙算一致只證明內容
+            # 未變，不得自動推進基準、不得清除新命中、不得升綠；
+            # 遷移須重新 --approve（人工核准新格式基準）。
+            baseline_match = True  # 僅供不報假漂移，清除判定另擋
             migrated_count += 1
-            markers.append("hash 格式遷移至 v3（內容未變）")
+            markers.append("legacy hash 格式遷移待重新核准")
+            findings = findings + [Finding(
+                "黃", "完整性",
+                "legacy hash 基準（舊格式）內容未變但不得升綠、"
+                "不得清除新命中；遷移須重新 --approve 核准",
+                integrity=True)]
             if _legacy_mode_risk(files, entries):
                 findings = findings + [Finding(
                     "黃", "完整性",
@@ -6313,6 +7164,10 @@ def reaudit(root: Path) -> int:
             def _cleared(f):
                 if any(ack_clears(r, f) for r in ack_list):
                     return True
+                if baseline is not None and \
+                        baseline.get("hash_version") in (None, 1, 2) and \
+                        baseline.get("hash") != digest:
+                    return False  # v12 legacy 基準不清除任何命中
                 return baseline_match and baseline_clears(baseline, f)
             cleared = [f for f in reds + yellows if _cleared(f)]
             cleared_list = cleared
@@ -6372,7 +7227,7 @@ def reaudit(root: Path) -> int:
             meta = fetch_json(f"{github_api_base()}/repos/{owner}/{repo}")
         except Exception as e:
             system_counts["黃"] += 1
-            repo_lines.append(f"🟡 {owner_repo}：來源 repo 查詢失敗（{e}），"
+            repo_lines.append(f"🟡 {owner_repo}：來源 repo 查詢失敗（{safe_display(e)}），"
                               f"對帳不完整")
             continue
         problems = []
@@ -6448,7 +7303,7 @@ def reaudit(root: Path) -> int:
 
 class _GateArgumentParser(argparse.ArgumentParser):
     def error(self, message):
-        print(f"🔴 紅燈：參數錯誤（{message}），停手。")
+        print(f"🔴 紅燈：參數錯誤（{safe_display(message)}），停手。")
         print("用法：skill_check.py <URL或路徑> [--fast] "
               "[--approve | --install-to DIR] [--ack 理由] "
               "[--provenance owner/repo|unknown]")
@@ -6457,6 +7312,8 @@ class _GateArgumentParser(argparse.ArgumentParser):
 
 
 def main() -> int:
+    global _DEADLINE_TS
+    _DEADLINE_TS = time.monotonic() + _deadline_seconds()
     ap = _GateArgumentParser(add_help=True, description="技能安全審查閘門",
                              allow_abbrev=False)
     ap.add_argument("source", nargs="?", help="GitHub URL 或本地路徑")
@@ -6494,7 +7351,7 @@ def main() -> int:
         ap.error("缺少來源（GitHub URL 或本地路徑）")
     if provenance_arg and provenance_arg != "unknown" and not re.fullmatch(
             r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", provenance_arg):
-        print(f"🔴 紅燈：provenance 格式錯誤（{provenance_arg}），"
+        print(f"🔴 紅燈：provenance 格式錯誤（{safe_display(provenance_arg)}），"
               f"須為 owner/repo 或 unknown，停手。")
         return 20
     args = [ns.source]
@@ -6507,7 +7364,7 @@ def main() -> int:
     if source.startswith(("http://", "https://")):
         u = urlparse(source)
         if u.scheme != "https" or u.hostname not in ALLOWED_HOSTS:
-            print(f"🔴 紅燈：只接受 https 的 GitHub 連結（收到 {u.hostname}），停手。")
+            print(f"🔴 紅燈：只接受 https 的 GitHub 連結（收到 {safe_display(u.hostname)}），停手。")
             return 20
         tmp_ctx = tempfile.TemporaryDirectory(prefix="skill-check-")
         try:
@@ -6515,10 +7372,10 @@ def main() -> int:
              download_entries) = download_github(
                 source, Path(tmp_ctx.name))
         except RuntimeError as e:
-            print(f"🔴 紅燈：{e}")
+            print(f"🔴 紅燈：{safe_display(e)}")
             return 20
         except Exception as e:
-            print(f"🔴 紅燈：下載失敗（{e}）。連結可能已死——停手，不自動找替代品。")
+            print(f"🔴 紅燈：下載失敗（{safe_display(e)}）。連結可能已死——停手，不自動找替代品。")
             return 20
         findings += dl_findings
         notes += dl_notes
@@ -6529,7 +7386,7 @@ def main() -> int:
         elif p.is_dir() and (p / "SKILL.md").is_file():
             skill_dir = p
         else:
-            print(f"🔴 紅燈：{source} 不是含 SKILL.md 的目錄或 SKILL.md 檔，停手。")
+            print(f"🔴 紅燈：{safe_display(source)} 不是含 SKILL.md 的目錄或 SKILL.md 檔，停手。")
             return 20
         identity = f"local:{skill_dir}"
 
@@ -6564,7 +7421,7 @@ def main() -> int:
     # 校準：以下只附註不升黃
     if not skill_text.startswith("---"):
         notes.append("缺 frontmatter（附註，不升燈）")
-    if re.search(r"(deprecated|archived|已棄用|停止維護)", skill_text, re.IGNORECASE):
+    if re.search(r"(deprecated|archived|已棄用|停止維護)", skill_text):
         notes.append("SKILL.md 出現 deprecated/棄用字眼（附註，確認是警告別人還是自身已棄用）")
     scripts = [rel for rel, _p, _d, exe, _i in files if exe]
     if scripts:
@@ -6578,6 +7435,12 @@ def main() -> int:
     if "連外" in caps and "索取憑證" in caps:
         findings.append(Finding("黃", "能力組合",
                                 "同時具備連外與索取憑證能力，須確認金鑰去向"))
+    # v12 全域 deadline 檢查點：超時 fail-closed 明說
+    if _deadline_exceeded():
+        findings.append(Finding(
+            "黃", "掃描不完整",
+            f"全域 deadline（{_deadline_seconds():.0f} 秒）已到，"
+            f"沙箱/provenance 未跑完，審查不完整", integrity=True))
     # 沙箱
     sb_notes, sb_findings, sandbox_summary = sandbox_trial(skill_dir, files, fast)
     notes += sb_notes
@@ -6597,6 +7460,15 @@ def main() -> int:
         provenance = {"owner": "unknown", "repo": "unknown",
                       "repo_id": None, "owner_id": None,
                       "source": "explicit-unknown"}
+    elif provenance_arg and "/" in provenance_arg and \
+            _deadline_exceeded():
+        provenance = {"owner": "unknown", "repo": "unknown",
+                      "repo_id": None, "owner_id": None,
+                      "source": "provenance-unverified"}
+        findings.append(Finding(
+            "黃", "完整性",
+            "全域 deadline 已到，provenance 未驗證，記 unknown",
+            integrity=True))
     elif provenance_arg and "/" in provenance_arg:
         p_owner, p_repo = provenance_arg.split("/", 1)
         provenance = {"owner": "unknown", "repo": "unknown",
@@ -6724,8 +7596,14 @@ def main() -> int:
                 content_hash(files, entries, version=0)):
         baseline_match = True
         hash_migrated = True
-        notes.append("hash 格式遷移至 v3：舊版雙算一致，內容未變，"
-                     "不報漂移；核准/安裝時以 v3 推進基準")
+        notes.append("legacy hash 格式遷移：舊版雙算一致，內容未變，"
+                     "不報漂移；但舊基準不得升綠/清除新命中，"
+                     "遷移須重新 --approve")
+        findings.append(Finding(
+            "黃", "完整性",
+            "legacy hash 基準（舊格式）不得升綠、不得清除新命中；"
+            "遷移須重新 --approve 核准新格式基準",
+            integrity=True))
         if _legacy_mode_risk(files, entries):
             findings.append(Finding(
                 "黃", "完整性",
@@ -6802,6 +7680,8 @@ def main() -> int:
             return False
         if any(ack_clears(r, f) for r in ack_records):
             return True
+        if hash_migrated:
+            return False  # v12 legacy 基準不清除新命中
         return baseline_match and baseline_clears(baseline, f)
     eff_reds = [f for f in reds if not _prior_clears(f)]
     eff_yellows = [f for f in yellows if not _prior_clears(f)]
@@ -7133,7 +8013,7 @@ def main() -> int:
           + (f" @ {meta['commit_sha'][:12]}"
              if meta.get("commit_sha") else ""))
     print(f"hash：sha256:{digest[:16]}…（完整值已記入 registry）")
-    print(f"能力清單：{'、'.join(caps) if caps else '無（純文字技能）'}")
+    print(safe_display(f"能力清單：{'、'.join(caps) if caps else '無（純文字技能）'}"))
     if not entries and audit_complete:
         print(f"檔案：{len(files)} 檔全掃，腳本 {len(scripts)} 支")
     else:

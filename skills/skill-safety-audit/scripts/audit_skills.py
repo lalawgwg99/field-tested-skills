@@ -180,11 +180,17 @@ def audit_skill(skill_md: Path, root: Path) -> dict:
                                  + "（symlink 未跟隨）")
                 dirnames.remove(d)
         for name in sorted(filenames):
-            if len(all_paths) >= MAX_TOTAL_FILES:
-                unscanned.append("（檔案清單超過上限，後續未列未掃）")
+            if len(all_paths) >= MAX_TOTAL_FILES or \
+                    time.monotonic() - started > MAX_SECONDS:
+                # v12：上限到即停，不繼續走訪後續目錄
+                unscanned.append("（檔案清單/時間超過上限，後續未列未掃）")
                 dirnames[:] = []
+                capped = True
                 break
             all_paths.append(Path(dirpath) / name)
+        if capped:
+            dirnames[:] = []
+            break
     for fp in all_paths:
         if fp == skill_md:
             continue
@@ -364,12 +370,17 @@ def main() -> int:
 
     root = Path(args.root).expanduser().resolve()
     if not root.is_dir():
-        print(f"錯誤：{root} 不是目錄", file=sys.stderr)
+        print(f"錯誤：{_gate.safe_display(root)} 不是目錄", file=sys.stderr)
         return 2
     # v11：rglob 上限前置——走訪時計數封頂，不先全量列舉再截斷
     skill_files = []
     capped = 0
+    _walk_started = time.monotonic()
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        if time.monotonic() - _walk_started > MAX_SECONDS:
+            capped += 1
+            dirnames[:] = []
+            break
         dirnames.sort()
         if "SKILL.md" in filenames:
             if len(skill_files) >= MAX_SKILLS:
@@ -388,10 +399,11 @@ def main() -> int:
 
     started = time.monotonic()
     results = []
-    for p in skill_files:
+    for _i, p in enumerate(skill_files):
         if time.monotonic() - started > MAX_SECONDS:
-            capped += 1
-            continue
+            # v12：全域 deadline 到即停，剩餘全計未掃不繼續走
+            capped += len(skill_files) - _i
+            break
         results.append(audit_skill(p, root))
     if capped:
         results.append({

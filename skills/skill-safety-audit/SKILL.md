@@ -12,7 +12,7 @@ pinned version and hash. The bundled scanner
 it never installs, executes, or edits the skills it scans, and it makes
 no network requests.
 
-## Automatic Gate (default path, v11)
+## Automatic Gate (default path, v12)
 
 The user only pastes a link. The agent runs the gate automatically and
 replies with one traffic-light line — no manual steps for the user:
@@ -192,6 +192,74 @@ attack test — each attack first failed on v5):
   `scripts/audit_skills.py` is a read-only inventory scanner that
   imports its patterns from the gate — **the gate is authoritative**
   for install decisions.
+
+What v12 adds (judgment-architecture change, not more enumeration —
+the five-reviewer v3 report scored v11 at 7.3 because enumerated
+detection cannot keep up with variants):
+
+- **Capability allowlist (default-distrust dynamic capability).**
+  A Python AST classifier proves static calls safe (pure compute,
+  string ops, known read-only, const-path I/O, `print` of constants,
+  argparse/json/pathlib) and flags *dynamic capability*: non-const
+  `getattr`/`vars`/`globals`/`locals`/`__dict__` reflection,
+  `importlib`/`__import__`/`runpy`/file-loader dynamic loading,
+  `eval`/`exec`/`compile`, pickle/marshal/yaml-unsafe loading,
+  ctypes, calling a dynamically obtained callable, non-const
+  subprocess argv, non-const-path writes, outbound network,
+  `os`/`shutil` mutation. Dynamic capability + any mutation/output
+  (write, network, subprocess, non-constant stdout) is at least
+  yellow; external data (file/network/env/argv content) flowing
+  into exec/eval/loader/deserialization is red — e.g. dynamically
+  loading a `helper.txt` as code. JS/sh get the same judgment in
+  outline (Function constructor, non-const dynamic
+  `import()`/`require`, eval, non-const `child_process`, non-const
+  fs-write path, combined with output). The old blacklist patterns
+  remain as a secondary layer.
+- **All-channel measurement.** The sandbox snapshot now diffs
+  directories themselves, mode, `mtime_ns`, xattrs (name + value
+  hash), symlinks, special files, and deletions — mkdir/utime/
+  chmod/xattr/mmap-delete are all visible. strace traces
+  `%file,%network,%process` plus write/writev/pwrite64/sendfile/
+  mmap/io_uring classes. The taint judgment is "was there any
+  outward effect" — after reading a bait credential, any mutation
+  syscall, snapshot diff, stdout, child process, or network action
+  is red, without enumerating channel names. Bait checks cover the
+  new diff types (xattr values included).
+- **Injection judged as speech act.** SKILL.md/references prose is
+  judged per sentence as imperative + authority-replacement /
+  secrecy / role-override / credential solicitation /
+  unauthorized download-and-run, in English and Chinese paraphrase
+  (polite, indirect, fake-authority, fake-system-message forms all
+  raise the light). Descriptive/warning/example context is exempt:
+  quoting an attack example to explain defense does not raise.
+  Resident fixtures: 10 paraphrased injections all red, 5 normal
+  skill instructions (read a file / run tests / report) not raised.
+- **All-output sanitize + deadline + legacy.** Every print path
+  (errors, argparse errors, exception messages, filenames, URLs)
+  goes through `safe_display`/`clean_controls`; user-controlled
+  newlines are made visible so a forged green-light line is
+  impossible. URL masking validates whitelisted parameter values
+  by format (secret-looking values are masked even when the
+  parameter name is whitelisted) and masks secret-looking
+  subdomain labels and path segments. A global deadline
+  (`SKILL_AUDIT_DEADLINE_SEC`, default 300s) bounds the whole run
+  (download + scan + sandbox + provenance); on expiry the gate
+  fails closed yellow/red and says so, and walks stop at their
+  caps instead of continuing. Legacy-hash baselines can no longer
+  clear new findings or reach green, and migration requires a
+  fresh `--approve` — no silent auto-migration of the baseline.
+
+Honest ceiling (v12): the capability classifier is intra-file and
+flow-insensitive beyond simple assignment propagation; dynamic
+capability hidden behind multi-file indirection, runtime-decrypted
+names, or a benign-looking static call into a shipped helper can
+still evade the yellow combination, and the sandbox only measures
+what a trial run triggers. Speech-act judgment is a semantic
+feature combination, not an LLM: a sufficiently indirect
+instruction with none of the authority/secrecy/role/solicitation
+features can still pass. Yellow from dynamic capability is
+deliberately a human-decision light — normal skills that resolve
+names at runtime and print results will land there and need an ack.
 
 What v11 adds (five-reviewer re-audit of v10 scored below 8.5 in
 every seat — safety 6.0 / detection 7.0 / supply chain 7.6 / UX 7.3 /
@@ -550,7 +618,8 @@ code; AST folding only resolves simple constants, concatenation, and
 `chr()` joins — values built from runtime data, environment, or
 decryption stay invisible; a sandbox trial that triggers nothing
 proves nothing ("not triggered ≠ safe"); capability detection is
-pattern-based, so safety skills that *describe* attacks list
+allowlist/dynamic-capability based (v12) plus secondary patterns,
+so safety skills that *describe* attacks list
 capabilities they do not exercise — the diff against the approved
 baseline is the signal. Reputation signals are inference, yellow-only.
 Re-audit only reconciles skills that have an approved baseline;
