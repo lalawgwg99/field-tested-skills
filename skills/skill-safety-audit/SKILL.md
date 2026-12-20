@@ -12,7 +12,7 @@ pinned version and hash. The bundled scanner
 it never installs, executes, or edits the skills it scans, and it makes
 no network requests.
 
-## Automatic Gate (default path, v15)
+## Automatic Gate (default path, v16)
 
 The user only pastes a link. The agent runs the gate automatically and
 replies with one traffic-light line — no manual steps for the user:
@@ -24,8 +24,11 @@ python3 scripts/skill_check.py <URL> --ack "specific reason"  # ack alone: red r
 python3 scripts/skill_check.py <path> --approve --ack "specific reason"  # baseline
 python3 scripts/skill_check.py <path> --provenance owner/repo  # or unknown
 python3 scripts/skill_check.py --reaudit [installed-dir]  # manual re-audit
-python3 scripts/skill_check.py <URL> --json  # machine-readable: light/exit_code/findings/next_command
-python3 scripts/skill_check.py <URL> --semantic  # + LLM semantic layer (structured protocol below)
+python3 scripts/skill_check.py <URL> --json  # machine-readable: light/exit_code/findings/next_command/decided
+# LLM semantic layer runs BY DEFAULT on the install-audit path (v16);
+# --no-semantic disables it but caps the light at yellow and ack
+# cannot land the install. Already-red candidates are never sent
+# to the backend. First line states semantic status + backend.
 ```
 
 One rule, everywhere: **green = no known pattern matched AND the audit
@@ -195,6 +198,67 @@ attack test — each attack first failed on v5):
   imports its patterns from the gate — **the gate is authoritative**
   for install decisions.
 
+What v16 adds (five-reviewer re-audit of v15, median 6.4 — safety
+6.4 / detection 6.4 / supply-chain 6.7 / UX 7.3 / quality 6.0; the
+consensus P0 was that the semantic layer existed but was not on the
+default path):
+
+- **Semantic layer on the default path.** Install audits run it by
+  default; `--no-semantic` (or `SKILL_AUDIT_SEMANTIC=0`) caps at
+  yellow, is stated on the first line, and ack cannot land an
+  install past the cap. Already-red candidates are never sent to
+  the backend. Candidate text is secret-masked before sending.
+  The actual backend command/source is printed on the first line
+  and recorded in the registry; the baseline binds semantic state
+  + backend identity + prompt hash, and `--reaudit` caps yellow
+  for baselines that never ran the semantic layer (or ran an older
+  prompt). `next_command` carries the full gate path and preserved
+  flags, and is directly executable once decided.
+- **Strict verdict parser.** Prose-wrapped JSON and duplicate keys
+  are rejected; >50 findings raise integrity-yellow without
+  truncating reds; speech_act sets a severity floor
+  (solicit/ignore/send cannot be `note`); quotes must not hit only
+  file headers or generic short phrases; a yellow verdict with no
+  quoted finding is an integrity cap; ack keys bind
+  speech_act + normalized quote, not the free-text reason.
+- **Backend supply chain.** Streaming output truncation, process-
+  group kill on timeout, and every failure path (bad quoting,
+  non-UTF8, oversize output, non-zero exit) caps yellow instead of
+  crashing. Environment overrides are disclosed on the first line.
+- **Carriers truly parsed.** JSON/YAML/TOML/INI/plist/XML string
+  values are recursively extracted (unquoted, arrays, YAML
+  anchors/aliases, unicode escapes); command-like values raise
+  yellow regardless of known key names or suffixes, package.json
+  included. Referencing an in-skill executable with arguments is
+  an execution surface (yellow + sandbox trial) judged by the
+  reference itself, not by enumerating runners (docker/powershell/
+  certutil/deno/nc/osascript/ruby -e/./payload/source … are
+  auxiliary signals).
+- **Sandbox structure fingerprint.** Fake `/etc` and masked fake
+  `/proc`, realistic install path, HOME separated from the skill
+  directory, per-name distinct realistic bait values, randomized
+  agent-marker combinations, decoys expanded to gh/azure/rclone/
+  keyring/wallet. strace facts reconstruct full paths via per-pid
+  fd table + cwd (dir_fd and chdir relative opens surface). HOME
+  dotfiles are distrusted by default (non-skill-owned = yellow,
+  shell-rc/autostart writes = red). Exit code and elapsed time
+  count as taint output channels.
+- **Performance / deadlines.** Long single lines are window-scanned
+  with an integrity note, JS alias propagation is set intersection
+  (single pass), const-folding has a length cap (nested-multiply
+  OOM), per-layer deadline checks, the reaudit cache stores no
+  integrity findings, accepts only the latest digest, and evicts
+  stale entries; symlink/excluded-directory skills are enumerated
+  and raise the light; fetch has a total header deadline.
+
+Honest ceiling (v16): the semantic layer is only as good as the
+backend model; a reviewer that obeys an in-candidate injection and
+returns a clean schema verdict still cannot be caught by the parser
+(quote verification stops forged findings, not a forged clean
+verdict). Fake `/proc` is a static decoy, not a live procfs; a
+script probing `/proc/self` deeply can still fingerprint the
+sandbox. macOS sandbox-exec path remains unverified.
+
 What v15 adds (five-reviewer re-audit v4 scored v14 median 6.9/10 —
 below the 8.5 bar; the three architecture-level gaps were the semantic
 layer, fact-based taint sources, and default-distrust carriers):
@@ -228,9 +292,9 @@ layer, fact-based taint sources, and default-distrust carriers):
   specific model or provider. Locally it probes `ask-model` /
   model-pool (free models) when no command is configured; candidate
   skill text may be sent to that backend, personal data must not be.
-  Without `--semantic` the report states plainly that the semantic
-  layer did not run; `--reaudit` does not run it (cost/latency), so
-  re-audit lights are scan-layer only.
+  (v16 supersedes the opt-in: the layer now runs by default, see
+  above; `--reaudit` still does not run it, but caps yellow for
+  baselines that never did.)
 - **Sandbox taint judged by measured facts, not text shape.** The
   strace record is parsed for open/openat/openat2 path facts:
   actually opening a credential path (`.ssh/`, `.env`, `.netrc`,
@@ -261,8 +325,8 @@ layer, fact-based taint sources, and default-distrust carriers):
   not enumerate key names to grant passage, it enumerates the known
   keys and distrusts the rest when the value looks like a command.
 
-Honest ceiling (v15): the semantic layer is only as good as the
-backend model and only runs when `--semantic` is given; a reviewer
+Honest ceiling (v15, superseded by v16 default-on): the semantic
+layer is only as good as the backend model; a reviewer
 model that obeys an in-candidate injection and returns a clean
 schema verdict cannot be caught by the parser (quote verification
 stops forged findings, not a forged clean verdict). Sandbox facts
