@@ -20,7 +20,10 @@ import sys
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
+try:
+    from zoneinfo import ZoneInfo
+except Exception:  # 無 tzdata 環境 fallback
+    ZoneInfo = None
 from urllib.parse import urlparse
 
 # 單一真源：pattern 全部 import 自閘門 skill_check.py，不自維護副本
@@ -82,9 +85,12 @@ MAX_SECONDS = 120
 
 
 def _read_capped(path: Path, cap: int = MAX_READ) -> bytes:
-    """先 stat st_size 再限量讀，不全讀大檔進記憶體。"""
+    """先 lstat 確認一般檔再限量讀：FIFO/裝置不開啟不掛死（v10）。"""
     try:
-        if path.stat().st_size > cap:
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            return b""
+        if st.st_size > cap:
             with path.open("rb") as fh:
                 return fh.read(cap)
     except OSError:
@@ -99,7 +105,31 @@ def _read_capped(path: Path, cap: int = MAX_READ) -> bytes:
 def audit_skill(skill_md: Path, root: Path) -> dict:
     started = time.monotonic()
     findings = []  # (等級, 類別, 說明)
+    # symlink 外讀判定：SKILL.md 是 symlink 且目標在 root 外，
+    # 不跟隨讀取，列未掃（v10）
+    if skill_md.is_symlink():
+        try:
+            target = skill_md.resolve()
+            inside = root.resolve() in target.parents
+        except (RuntimeError, OSError):
+            inside = False
+        if not inside:
+            findings.append(("高", "symlink",
+                             "SKILL.md 為指向掃描目錄外的 symlink，"
+                             "未跟隨讀取，停手確認"))
+            return {"rel": str(skill_md.relative_to(root)),
+                    "name": skill_md.parent.name, "lines": 0,
+                    "urls": [], "domains": Counter(), "scripts": [],
+                    "findings": findings, "worst": 3}
     try:
+        if not stat.S_ISREG(skill_md.lstat().st_mode):
+            findings.append(("中", "未掃內容",
+                             "SKILL.md 為特殊檔案（FIFO/裝置），"
+                             "未開啟未掃，不假乾淨"))
+            return {"rel": str(skill_md.relative_to(root)),
+                    "name": skill_md.parent.name, "lines": 0,
+                    "urls": [], "domains": Counter(), "scripts": [],
+                    "findings": findings, "worst": 2}
         skill_size = skill_md.stat().st_size
     except OSError:
         skill_size = 0
@@ -125,7 +155,7 @@ def audit_skill(skill_md: Path, root: Path) -> dict:
             findings.append(("低", "frontmatter", "frontmatter 缺 description"))
 
     urls = URL_RE.findall(text)
-    domains = Counter(urlparse(u).netloc for u in urls)
+    domains = Counter(urlparse(u).hostname or "(無法解析)" for u in urls)
     if len(domains) >= 8:
         findings.append(("低", "外部連結",
                          f"外連網域 {len(domains)} 個（≥8），逐一確認與技能用途相關"))
@@ -278,7 +308,12 @@ def render(results: list, root: Path, max_links: int) -> str:
     out = []
     out.append("# 技能安全掃描報告")
     out.append("")
-    today = datetime.now(ZoneInfo("Asia/Taipei")).date().isoformat()
+    try:
+        tz = ZoneInfo("Asia/Taipei") if ZoneInfo else None
+    except Exception:
+        tz = None
+    from datetime import timezone as _tz
+    today = datetime.now(tz or _tz.utc).date().isoformat()
     out.append(f"- 掃描日期：{today}（Asia/Taipei）")
     out.append(f"- 掃描範圍：`{root}` 下 {total} 支 SKILL.md（唯讀、未連外網、未執行任何被掃程式）")
     out.append(f"- 風險分佈：高 {by_level.get(3, 0)} 支／中 {by_level.get(2, 0)} 支／"
@@ -298,7 +333,7 @@ def render(results: list, root: Path, max_links: int) -> str:
             dom = "、".join(f"{d}×{c}" for d, c in r["domains"].most_common())
             out.append(f"- 外部連結：{len(r['urls'])} 條，網域 {len(r['domains'])} 個（{dom}）")
             for u in r["urls"][:max_links]:
-                out.append(f"  - {u}")
+                out.append(f"  - {_gate.mask_secrets(u)}")
             if len(r["urls"]) > max_links:
                 out.append(f"  - …其餘 {len(r['urls']) - max_links} 條略")
         else:
@@ -330,7 +365,24 @@ def main() -> int:
         print(f"錯誤：{root} 下找不到 SKILL.md", file=sys.stderr)
         return 2
 
-    results = [audit_skill(p, root) for p in skill_files]
+    # 全域上限（v10）：技能數/總時間封頂，超出明示未掃不假乾淨
+    started = time.monotonic()
+    results = []
+    capped = 0
+    for p in skill_files:
+        if len(results) >= 2000 or \
+                time.monotonic() - started > MAX_SECONDS:
+            capped += 1
+            continue
+        results.append(audit_skill(p, root))
+    if capped:
+        results.append({
+            "rel": "(全域上限)", "name": "(全域上限)", "lines": 0,
+            "urls": [], "domains": Counter(), "scripts": [],
+            "findings": [("中", "未掃內容",
+                          f"{capped} 支技能超過全域掃描上限未掃，"
+                          f"審查不完整不假乾淨")],
+            "worst": 2})
     report = render(results, root, args.max_links)
     if args.output:
         Path(args.output).expanduser().write_text(report, encoding="utf-8")

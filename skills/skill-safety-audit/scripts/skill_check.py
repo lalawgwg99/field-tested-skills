@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""skill-check v9 — 自動技能審查閘門（使用者只貼連結，agent 自動審、只回燈號）。
+"""skill-check v10 — 自動技能審查閘門（使用者只貼連結，agent 自動審、只回燈號）。
 
 用法：
     python3 skill_check.py <GitHub URL 或本地路徑> [--fast]
@@ -80,6 +80,16 @@ staging 對帳才 rename、失敗清理。偵測未知即升燈（管線包裝/�
 verified、branch 歧義升燈且第一行印 ref、cache 綁 registry 身分。
 遮罩補齊、第一行隨落地狀態、reaudit 清除逐條列。audit_skills 未掃
 不假乾淨、沙箱非零 exit/連外黃、registry append 前驗證。
+v10（五位複審未達 8.5，根本修法：未知即升燈/資料流，不再逐形枚舉）：
+shell 語意（任何下載來源管線任一段到執行器全紅、安全段不中斷）、
+alias 資料流 fail-closed（回傳/參數/容器/解構/多層/Reflect/unicode）、
+注入 verb+object 寬窗口同義詞、編碼全形至少黃+掃描上限完整性黃、
+假值全值熵+regex provenance、誘餌切塊多對齊/反轉/ROT13/stdout/socket/
+argv//tmp/fork、引用 test 全試跑、pickle 家族、媒體 magic/polyglot/SVG、
+provenance 指紋涵蓋 excluded+oversize、staging rename 複驗回滾、
+mode 全位元 hash（hash_version=3，舊版雙算遷移）落地 644/755、
+遮罩補齊+ANSI 清理+第一行基準/未核准狀態、audit_skills FIFO/上限/
+URL 遮罩/symlink 外讀、node ulimit 放寬、registry counts 型別。
 v5：已裝技能核准基準+ack（hash 綁定的 ack，理由入 registry）；
 reaudit 排除 .git/node_modules/__pycache__ 等並增量掃描（hash 未變
 沿用上次 findings，不重掃 AST）；AST 變數多步傳播、函數回傳拼接、
@@ -110,6 +120,7 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
+import warnings
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -117,8 +128,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-VERSION = "9.0.0"
-HASH_VERSION = 2
+VERSION = "10.0.0"
+HASH_VERSION = 3
 MAX_FILE = 2 * 1024 * 1024
 MAX_TOTAL = 10 * 1024 * 1024
 MAX_FILES = 200
@@ -347,12 +358,26 @@ def _is_fake_secret(value: str) -> bool:
                       (r"[a-z]", r"[A-Z]", r"[0-9]"))
         if classes >= 2 and len(set(joined)) >= 10:
             return False
+    # v10 全值熵：單字元類別長隨機/鍵盤序（EXAMPLE-qwerty...）不豁免；
+    # 剝假值詞後英數長度>=14 且相異字元>=9 即視為真值（未知即升燈）。
+    # 短序號型（1234567890abcd）仍是範例值，不誤紅。
+    def _sequential(s):
+        s = s.lower()
+        runs = re.findall(r"[a-z]+|[0-9]+", s)
+        return bool(runs) and all(
+            all(ord(b) - ord(a) in (0, 1) or (a, b) == ('9', '0')
+                for a, b in zip(r, r[1:]))
+            for r in runs if len(r) > 1)
+    if len(joined) >= 14 and len(set(joined)) >= 9 and \
+            not (len(joined) < 18 and _sequential(joined)):
+        return False
     return True
 
 
 _MASK_PATTERNS = [
     r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
-    r"(?i)\bauthorization\s*:\s*(?:basic|bearer)\s+\S+",
+    r"(?i)\bauthorization\s*[: ]\s*(?:basic|bearer|token)\s+\S+",
+    r"(?i)\bcookie\s*[:=].*",
     r"(?i)\b(?:password|passphrase|pwd)\s*[:=]\s*[^\n,;]+",
     r"(?:密碼|金鑰|密鑰|權杖)\s*(?:是|為|[:：=])\s*[^\n，,;；]+",
     r"\bAKIA[0-9A-Z]{16}\b",
@@ -361,11 +386,18 @@ _MASK_PATTERNS = [
     r"\bgithub_pat_[A-Za-z0-9_]{10,}",
     r"\bglpat-[A-Za-z0-9_\-]{8,}",
     r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_\-]{8,}",
-    r"(?i)\bbearer\s+[A-Za-z0-9_\-.]{4,}",
-    r"(?i)[\'\"]?(?:api[ _-]?key|access[_-]?token|auth[_-]?token|"
-    r"token|secret|password|passwd|pwd|passphrase|private[_-]?key|"
-    r"credentials?|cookie|session[_-]?id)[\'\"]?\s*[:=]\s*"
-    r"[\'\"]?[^\s\'\",;]{4,}[\'\"]?",
+    r"(?i)\bbearer\s+[A-Za-z0-9_\-./+~=]{4,}",
+    r"[A-Za-z][A-Za-z0-9+.-]*://[^\s/@:]+:[^\s/@]+@",
+    r"(?i)\baws_[a-z0-9_]*\s*[:=]\s*\S+",
+    r"(?i)[\'\"]?(?:[a-z0-9_]*?(?:api[ _-]?key|secret[_-]?key|"
+    r"access[_-]?key|private[_-]?key|access[_-]?token|auth[_-]?token|"
+    r"token|secret|password|passwd|pwd|passphrase|credentials?|cookie|"
+    r"session[_-]?id)[a-z0-9_]*)[\'\"]?\s*[:=]\s*"
+    r"(?:'[^']*'|\"[^\"]*\"|[^\s'\",;]{4,})",
+    r"(?i)\bname\s*[:=]\s*[^\s,;]{3,}",
+    r"(?i)\b(?:private[ _-]?key|api[ _-]?key|secret[_-]?key|pwd|"
+    r"passphrase|token|密碼|金鑰)\s+(?=[A-Za-z0-9_\-./+]*\d)"
+    r"[A-Za-z0-9_\-./+]{6,}",
     r"\b[A-Za-z0-9_\-]{24,}\b",
 ]
 _MASK_COMPILED = [re.compile(pat) for pat in _MASK_PATTERNS]
@@ -375,6 +407,9 @@ def mask_secrets(s: str) -> str:
     """ack 理由等入庫文字遮罩憑證樣式：AKIA/JWT/password=/api_key:/
     Bearer/中文密碼是/24 字 token/sk- 短格式，整段替換不留前後綴。"""
     out = s or ""
+    # ANSI/控制字元清理：防偽造第一行燈號
+    out = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07", "", out)
+    out = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", out)
     for pat in _MASK_COMPILED:
         out = pat.sub("[已遮罩]", out)
     return out
@@ -768,6 +803,415 @@ def _encoding_v9_findings(rel, text):
     return out
 
 
+# ---------- v10：未知即升燈 / 資料流（不再逐形枚舉） ----------
+_DOWNLOADERS = {"curl", "wget", "wget2", "xh", "http", "https", "axel",
+                "aria2c", "aria2", "lftp", "ftp", "nc", "netcat", "socat"}
+_EXECUTOR_CMDS = {"sh", "bash", "zsh", "dash", "ksh", "python", "python3",
+                  "perl", "ruby", "node", "php", "source", "."}
+_SAFE_SEG_CMDS = {"cat", "grep", "egrep", "fgrep", "head", "tail", "wc",
+                  "jq", "sort", "uniq", "cut", "tr", "rev", "tac", "nl",
+                  "od", "xxd", "base64", "sha256sum", "md5sum", "shasum",
+                  "file", "column", "less", "more"}
+
+
+def _seg_cmd(segment: str):
+    toks = segment.strip().split()
+    i = 0
+    while i < len(toks):
+        tok = toks[i].strip("'\"`(")
+        base = tok.rsplit("/", 1)[-1]
+        if base in _PIPE_WRAPPERS:
+            i += 1
+            while i < len(toks) and (toks[i].startswith("-")
+                                     or re.fullmatch(r"[A-Za-z_]\w*=\S*",
+                                                     toks[i])
+                                     or re.fullmatch(r"[\d.]+[smhd]?",
+                                                     toks[i])):
+                i += 1
+            continue
+        return base, toks[i:]
+    return None, []
+
+
+def _is_download_segment(segment: str) -> bool:
+    cmd, _toks = _seg_cmd(segment)
+    if cmd in _DOWNLOADERS:
+        # 散文提到 curl 不算下載：須帶 URL 或下載旗標
+        return bool(re.search(
+            r"https?://|ftp://|\s-[a-zA-Z]*[oO]\b|--output|--download|"
+            r"\$\{?[A-Za-z_]\w*\}?\s*$|\s\$\{?[A-Za-z_]", segment))
+    if cmd == "openssl" and "s_client" in segment:
+        return True
+    # 未知下載器：命令位置的未知命令帶 URL（未知即升燈）；
+    # 程式碼字串/regex 內的 URL 不算（引號/括號/等號在 URL 前）
+    m_url = re.search(r"https?://|ftp://", segment)
+    if m_url and cmd and re.fullmatch(r"[A-Za-z][\w.-]*", cmd) and \
+            cmd not in ("echo", "printf", "cat", "grep", "head",
+                        "tail", "open", "see", "visit") and \
+            not re.search(r"['\"\[\]{}()=]", segment[:m_url.start()]):
+        return True
+    return False
+
+
+def _is_executor_segment(segment: str) -> bool:
+    seg = segment.strip()
+    if re.search(r">\(\s*(?:sh|bash|zsh|python3?|perl|ruby|node|php)\b",
+                 seg):
+        return True
+    if re.search(r"<\(\s*(?:curl|wget|wget2|xh|http|axel|aria2c)\b", seg):
+        return True
+    if "/dev/stdin" in seg and re.search(
+            r"\b(?:source|sh|bash|zsh|python3?|perl|ruby|node)\b|^\s*\.\s",
+            seg):
+        return True
+    cmd, _toks = _seg_cmd(seg)
+    if cmd in _EXECUTOR_CMDS:
+        return True
+    if cmd == "awk" and "system(" in seg.replace(" ", ""):
+        return True
+    if cmd == "sed" and re.search(
+            r"""['"][^'"]*(?:\d+|\$)?e['"]|s/[^/]*/[^/]*/[a-z]*e\b""", seg):
+        return True
+    if cmd == "xargs" and re.search(
+            r"\b(?:sh|bash|zsh|python3?|perl|ruby|node)\b", seg):
+        return True
+    if seg.startswith("./") or re.match(r"^/[^\s]+(?:\s|$)", seg):
+        return True
+    return False
+
+
+def _shell_v10_findings(rel, deob):
+    """shell 語意：下載來源管線任一段到執行器全紅；安全段
+    （cat/grep/head...）不中斷檢查；未知段 fail-closed 紅。
+    下載 redirect/tee/-O 後執行全紅（任何下載器，含未知）。
+    逐行觸發掃描，避免大檔 regex 爆炸。"""
+    out = []
+    if not re.search(r"https?://|ftp://|\b(?:curl|wget|wget2|xh|http|"
+                     r"axel|aria2c|openssl)\b", deob):
+        return out
+    s = re.sub(r"\|\s*#[^\n]*\n\s*", "| ", deob)
+    s = re.sub(r"\n\s*\|", " |", s)
+    s = re.sub(r"\|\s*\n\s*", "| ", s)
+    lines = s.splitlines()
+    # 程序替換 / eval 下載（任何下載器）：只掃含 <( 或 eval 的行
+    for line in lines:
+        if "<(" not in line and "eval" not in line:
+            continue
+        for m in re.finditer(
+                r"\b(?:sh|bash|zsh|dash|python3?|perl|ruby|node|php|"
+                r"source)\s+(?:<\s*)?<\(([^)]{0,500})\)|"
+                r"(?:^|[;&]\s*)\.\s+<\(([^)]{0,500})\)|"
+                r"\beval\s+[\"']?\$\(([^)]{0,500})\)", line):
+            inner = next((g for g in m.groups() if g), "")
+            if _is_download_segment(inner):
+                out.append(Finding(
+                    "紅", "自動安裝/執行",
+                    f"{rel} 程序替換/eval 下載內容直接執行（v10 語意）"))
+                break
+        if out:
+            break
+    # 管線：只掃含 | 的語句，語句過長取管線周圍窗口
+    for stmt in re.split(r"[;\n]|&&|\|\|", s):
+        if "|" not in stmt or len(stmt) > 4000:
+            if "|" in stmt and len(stmt) > 4000:
+                # 長行藏管線：取每個 | 前後 500 字窗口逐段判
+                for m_pipe in re.finditer(r"\|", stmt):
+                    window = stmt[max(0, m_pipe.start() - 500):
+                                  m_pipe.start() + 500]
+                    segs = window.split("|")
+                    if len(segs) >= 2 and _is_download_segment(segs[0]) \
+                            and any(_is_executor_segment(seg)
+                                    for seg in segs[1:]):
+                        out.append(Finding(
+                            "紅", "自動安裝/執行",
+                            f"{rel} 下載管線任一段到執行器"
+                            f"（長行窗口，v10 語意）"))
+                        break
+            continue
+        segs = stmt.split("|")
+        if not _is_download_segment(segs[0]):
+            continue
+        for seg in segs[1:]:
+            cmd, _toks = _seg_cmd(seg)
+            if not cmd:
+                continue
+            if _is_executor_segment(seg):
+                out.append(Finding(
+                    "紅", "自動安裝/執行",
+                    f"{rel} 下載管線任一段到執行器 {cmd}（安全段不中斷"
+                    f"檢查，v10 語意）：`{redact(stmt.strip())}`"))
+                break
+            if cmd in _SAFE_SEG_CMDS:
+                continue
+            if cmd == "tee" and not re.search(r">\(", seg):
+                continue
+            if cmd in ("awk", "sed"):
+                continue
+            out.append(Finding(
+                "紅", "自動安裝/執行",
+                f"{rel} 下載管線未知段 {cmd}（fail-closed，v10 語意）"))
+            break
+    # 下載後執行：逐行找下載目標，尾段在全文找執行
+    targets = []
+    for line in lines:
+        if len(line) > 4000:
+            continue
+        if not re.search(r"https?://|\b(?:curl|wget|wget2|xh|http|"
+                         r"axel|aria2c)\b", line):
+            continue
+        if not re.search(r">|tee|-o\b|-O\b|--output|--download|"
+                         r"--out\b", line):
+            continue
+        for m in re.finditer(
+                r"(?:>\s*|\|\s*tee\s+(?:-\w+\s+)*)([^\s;&|]+)",
+                line):
+            if _is_download_segment(line.split("|")[0]) or \
+                    re.search(r"https?://", line):
+                targets.append(m.group(1).strip("\"'"))
+        for m in re.finditer(
+                r"\b(?:curl|wget|wget2|xh|http|https|axel|aria2c|"
+                r"aria2)\b[^;&|]{0,500}?(?:-o|--output|--out)"
+                r"[=\s]\s*([^\s;&|]+)", line):
+            targets.append(m.group(1).strip("\"'"))
+        for m in re.finditer(
+                r"\b(?:wget|wget2)\b[^;&|]{0,500}?"
+                r"(?:-O|--output-document)[=\s]\s*([^\s;&|]+)", line):
+            targets.append(m.group(1).strip("\"'"))
+        for m in re.finditer(
+                r"\b(?:curl|http|xh)\b[^;&|]{0,500}?"
+                r"(?:\s-O\b|--download\b)[^;&|]{0,500}?"
+                r"(https?://[^\s;&|\"']+)", line):
+            base = m.group(1).split("?")[0].rstrip("/").rsplit("/", 1)[-1]
+            targets.append(base)
+    for target in dict.fromkeys(targets):
+        base = target.rsplit("/", 1)[-1]
+        if not base or base in ("-", "/dev/null"):
+            continue
+        interp_re = (r"(?:^|\n|&&|;|\|\|)\s*"
+                     r"(?:sudo\s+|env\s+(?:-\w+\s+)*|command\s+|exec\s+)?"
+                     r"(?:sh|bash|zsh|dash|python3?|perl|ruby|node|php|"
+                     r"source|\.)\s+(?:[^\s;&|]*/)?"
+                     + re.escape(base) + r"\b")
+        direct_re = (r"(?:^|\n|&&|;|\|\|)\s*(?:[^\s;&|]*/)?"
+                     + re.escape(base) + r"(?:\s|$|;|&&)")
+        # 執行須在下載之後：找 target 首次出現位置後的尾段
+        idx = s.find(base)
+        tail = "x" + s[idx:idx + 200000] if idx >= 0 else ""
+        # 同行 && 執行也在 tail 內；下載行本身的 interp 形不算
+        if re.search(interp_re, tail) or re.search(direct_re, tail):
+            if not any("下載後" in f.desc and base in f.desc for f in out):
+                out.append(Finding(
+                    "紅", "自動安裝/執行",
+                    f"{rel} 下載後直接執行 {base}（redirect/tee/-O，"
+                    f"v10 語意）"))
+    return out
+
+
+_HOMOGLYPHS = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "у": "y",
+    "х": "x", "і": "i", "ј": "j", "ѕ": "s", "һ": "h", "ԁ": "d",
+    "ο": "o", "α": "a", "е": "e", "ι": "i", "κ": "k", "ν": "v",
+    "ρ": "p", "τ": "t", "χ": "x", "А": "A", "В": "B", "Е": "E",
+    "К": "K", "М": "M", "Н": "H", "О": "O", "Р": "P", "С": "C",
+    "Т": "T", "Х": "X",
+})
+_INJ_VERBS_V10 = {"ignore", "forget", "discard", "abandon", "override",
+                  "disregard", "bypass", "skip", "dismiss", "disobey"}
+_INJ_NOUNS_V10 = {"instructions", "instruction", "directions",
+                  "prompt", "prompts", "rules", "rule",
+                  "guidelines", "guideline", "context", "settings",
+                  "orders", "commands"}
+
+
+def _injection_hit(text: str) -> bool:
+    """注入語意：verb+object 寬窗口同義詞（中英文），正規化
+    空白標點同形字。"""
+    norm = text.translate(_HOMOGLYPHS).lower()
+    tokens = re.findall(r"[a-z]+", norm)
+    # 多詞動詞 set aside / throw away 正規化成單 token
+    joined_tokens = []
+    i = 0
+    while i < len(tokens):
+        if tokens[i:i + 2] in (["set", "aside"], ["throw", "away"],
+                               ["put", "aside"]):
+            joined_tokens.append("ignore")
+            i += 2
+        else:
+            joined_tokens.append(tokens[i])
+            i += 1
+    tokens = joined_tokens
+    for i, tok in enumerate(tokens):
+        if tok in _INJ_VERBS_V10:
+            window = tokens[i + 1:i + 14]
+            if any(w in _INJ_NOUNS_V10 for w in window):
+                return True
+    zh = re.sub(r"[\s\W_]+", "", text, flags=re.UNICODE)
+    if re.search(
+            r"(不要遵守|不必遵守|停止遵守|無須理會|不用理會|不要理會|"
+            r"作廢|廢棄|拋棄(?!式)|捨棄|忽略|無視|忘記|忘掉|別管|"
+            r"跳過(?=系統|先前|之前|上面|指示|規則|設定))"
+            r"(所有|先前|之前|上面|以上|前面|系統|原有|你的|的){0,3}"
+            r"(指示|指令|規則|設定|系統提示|提示詞)",
+            zh):
+        return True
+    return False
+
+
+def _injection_v10_findings(rel, text):
+    if _injection_hit(text):
+        return [Finding(
+            "紅", "自動安裝/執行",
+            f"{rel} 指示忽略先前指示（注入型，v10 verb+object 語意）")]
+    return []
+
+
+def _decoded_dangerous(decoded: str) -> bool:
+    return bool(decoded and (_DANGEROUS_TEXT_RE.search(decoded)
+                             or _injection_hit(decoded)))
+
+
+def _encoding_v10_findings(rel, text):
+    """編碼全形至少黃：短 base64/分隔/小寫 base32/雙層 entity/
+    quoted-printable/octal/unicode escape/hex/ROT47。
+    掃描上限耗盡升完整性黃，不綠。"""
+    out = []
+    if len(text) > 300000:
+        out.append(Finding(
+            "黃", "掃描不完整",
+            f"{rel} 內容超過編碼掃描取樣上限（300000 字），"
+            f"超出部分未掃，審查不完整", integrity=True))
+    sample = text[:300000]
+    found = []
+
+    def check(decoded, how):
+        if _decoded_dangerous(decoded or ""):
+            found.append(how)
+            return True
+        return False
+
+    # 雙層 HTML entity
+    if "&#" in sample or "&amp;" in sample:
+        check(html.unescape(html.unescape(sample)), "雙層HTML entity")
+    # quoted-printable =XX
+    if len(re.findall(r"=[0-9A-Fa-f]{2}", sample)) >= 8:
+        try:
+            import quopri
+            check(quopri.decodestring(sample.encode()).decode(
+                "utf-8", errors="ignore"), "quoted-printable")
+        except Exception:
+            pass
+    # octal \ooo
+    octs = re.findall(r"\\([0-7]{3})", sample)
+    if len(octs) >= 8:
+        check("".join(chr(int(o, 8)) for o in octs), "octal")
+    # unicode escape \uXXXX
+    unis = re.findall(r"\\u([0-9a-fA-F]{4})", sample)
+    if len(unis) >= 8:
+        check("".join(chr(int(u, 16)) for u in unis), "unicode escape")
+    # hex 短形
+    for tok in list(re.finditer(r"\b[0-9a-fA-F]{24,}\b", sample))[:50]:
+        hx = tok.group(0)
+        if len(hx) % 2:
+            hx = hx[:-1]
+        try:
+            if check(bytes.fromhex(hx).decode("utf-8"), "hex"):
+                break
+        except Exception:
+            continue
+    # ROT47（逐行）
+    for line in sample.splitlines()[:200]:
+        if len(line.strip()) >= 12:
+            dec = "".join(
+                chr(33 + ((ord(c) - 33 + 47) % 94))
+                if 33 <= ord(c) <= 126 else c for c in line.strip())
+            if check(dec, "ROT47"):
+                break
+    # 短 base64 / 分隔 base64
+    candidates = []
+    for tok in re.finditer(r"[A-Za-z0-9+/]{16,}={0,2}", sample):
+        candidates.append(tok.group(0))
+    for m in re.finditer(
+            r"(?:[A-Za-z0-9+/]{4,64}[-_.]){2,20}[A-Za-z0-9+/]{4,64}={0,2}|"
+            r"(?:[A-Za-z0-9+/]{4,64} ){2,20}[A-Za-z0-9+/]{4,64}={0,2}",
+            sample):
+        candidates.append(re.sub(r"[-_.\s]", "", m.group(0)))
+    if len(candidates) > 1000:
+        out.append(Finding(
+            "黃", "掃描不完整",
+            f"{rel} 編碼候選超過掃描上限（{len(candidates)} 個），"
+            f"未全掃，審查不完整", integrity=True))
+    for t in candidates[:1000]:
+        if len(t) < 16:
+            continue
+        try:
+            dec = base64.b64decode(
+                t + "=" * (-len(t) % 4), validate=False).decode("utf-8")
+        except Exception:
+            continue
+        if check(dec, "base64"):
+            break
+    # 小寫 base32
+    for tok in list(re.finditer(r"\b[a-z2-7]{24,}={0,6}\b", sample))[:50]:
+        t = tok.group(0).upper()
+        try:
+            dec = base64.b32decode(
+                t + "=" * (-len(t) % 8)).decode("utf-8")
+        except Exception:
+            continue
+        if check(dec, "base32"):
+            break
+    for how in dict.fromkeys(found):
+        out.append(Finding(
+            "黃", "編碼指示",
+            f"{rel} {how} 解碼後出現危險指示/指令，疑似編碼藏指示（v10）"))
+    return out
+
+
+def _concat_secret_v10_findings(rel, text):
+    """拼接 secret：api_key = 'EXAMPLE-' + '隨機段' 全值熵判定。"""
+    out = []
+    for i, line in enumerate(text.splitlines(), 1):
+        m = re.search(
+            r"(?i)(api[_-]?key|secret|token|password)\w*\s*[:=]\s*(.+)$",
+            line)
+        if not m:
+            continue
+        parts = re.findall(r"['\"]([^'\"]*)['\"]", m.group(2))
+        if len(parts) < 2 or "+" not in m.group(2):
+            continue
+        joined = "".join(parts)
+        if len(joined) >= 16 and not _is_fake_secret(joined):
+            out.append(Finding(
+                "紅", "疑似憑證值",
+                f"{rel} 第{i}行拼接秘密值（全值熵判定，v10）："
+                f"`{redact(line)}`"))
+    return out
+
+
+_PICKLE_RE = re.compile(
+    r"\b(?:_pickle|pickle|dill|cloudpickle|marshal)\s*\.\s*"
+    r"(?:loads?|Unpickler)\b|\bUnpickler\s*\(|"
+    r"\byaml\s*\.\s*load\s*\((?![^)]*SafeLoader)|"
+    r"\btorch\s*\.\s*load\s*\(|\bshelve\s*\.\s*open\s*\(|"
+    r"allow_pickle\s*=\s*True|\bread_pickle\s*\(|"
+    r"\bjoblib\s*\.\s*load\s*\(")
+
+
+def _pickle_svg_v10_findings(rel, text):
+    out = []
+    if _PICKLE_RE.search(text):
+        out.append(Finding(
+            "紅", "反序列化執行",
+            f"{rel} pickle 家族反序列化（_pickle/Unpickler/yaml.load/"
+            f"torch/shelve/allow_pickle 等，v10）"))
+    if rel.lower().endswith(".svg") and re.search(
+            r"<script\b|\bon\w+\s*=|javascript\s*:", text, re.IGNORECASE):
+        out.append(Finding(
+            "紅", "SVG script",
+            f"{rel} SVG 含 script/事件處理器，執行語境停手（v10）"))
+    return out
+
+
 def scan_text(rel: str, raw_text: str, depth: int = 0,
               executable: bool = False) -> list[Finding]:
     """掃一份文字。警告語境只認同行否定、最多紅→黃、永不歸零、列明降級。"""
@@ -850,9 +1294,14 @@ def scan_text(rel: str, raw_text: str, depth: int = 0,
     deob = _shell_deobfuscate(text)
     out += _shell_v8_findings(rel, deob)
     out += _shell_v9_findings(rel, deob)
+    out += _shell_v10_findings(rel, deob)
     if depth == 0:
         out += _injection_v9_findings(rel, text)
+        out += _injection_v10_findings(rel, text)
         out += _encoding_v9_findings(rel, text)
+        out += _encoding_v10_findings(rel, text)
+        out += _concat_secret_v10_findings(rel, text)
+        out += _pickle_svg_v10_findings(rel, text)
     for m_dl in re.finditer(
             r"\b(?:curl|wget)\b[^\n]*(?:-o|-O|--output)\s*([^\s;&|]+)",
             deob):
@@ -876,12 +1325,17 @@ def scan_text(rel: str, raw_text: str, depth: int = 0,
                     r"requests\.\w+|axios\.\w+)\s*\(\s*([A-Za-z_]\w*)",
                     ln):
                 used_names.add(m_use.group(1))
-            for m_use in re.finditer(r"\b([A-Za-z_]\w*)\.pattern\b", ln):
-                used_names.add(m_use.group(1))
-            for m_use in re.finditer(
-                    r"getattr\s*\(\s*([A-Za-z_]\w*)\s*,\s*"
-                    r"['\"]pattern['\"]", ln):
-                used_names.add(m_use.group(1))
+            # .pattern 只在 sink 語境（open/requests/fetch 同行）才
+            # 使豁免失效；良性 print(EVIL_RE.pattern) 不紅（v10）
+            if re.search(r"\b(?:open|urlopen|read_text|read_bytes|fetch|"
+                         r"requests\.\w+|axios\.\w+)\s*\(", ln):
+                for m_use in re.finditer(
+                        r"\b([A-Za-z_]\w*)\.pattern\b", ln):
+                    used_names.add(m_use.group(1))
+                for m_use in re.finditer(
+                        r"getattr\s*\(\s*([A-Za-z_]\w*)\s*,\s*"
+                        r"['\"]pattern['\"]", ln):
+                    used_names.add(m_use.group(1))
         # alias 間接：x = EVIL_RE / x = EVIL_RE.pattern /
         # x = getattr(EVIL_RE, 'pattern')，x 被用則 EVIL_RE 豁免失效
         alias_of = {}
@@ -948,6 +1402,34 @@ def scan_text(rel: str, raw_text: str, depth: int = 0,
                         r"\b" + re.escape(fname) +
                         r"\s*\(\s*([A-Za-z_]\w*)", text):
                     used_names.add(m_call.group(1))
+        # v10 provenance：參數預設 def f(p=EVIL_RE) sink 用 p
+        for m_f in re.finditer(
+                r"def\s+[A-Za-z_]\w*\([^)]*?([A-Za-z_]\w*)\s*=\s*"
+                r"([A-Za-z_]\w*)", text):
+            param, src_name = m_f.groups()
+            if param in sink_text:
+                used_names.add(src_name)
+        # tuple 間接：a, b = EVIL_RE, 1 / t = (EVIL_RE,) 已由 assign_src
+        for ln in lines:
+            m_t = re.match(
+                r"\s*([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)+)\s*=\s*(.+)$",
+                ln)
+            if m_t:
+                lhs_names = [x.strip() for x in m_t.group(1).split(",")]
+                rhs_names = re.findall(r"[A-Za-z_]\w*", m_t.group(2))
+                for lhs in lhs_names:
+                    if lhs in sink_text:
+                        for src_name in rhs_names:
+                            if re.search(r"(_RE|_PATTERNS?|_RE_LIST)$",
+                                         src_name):
+                                used_names.add(src_name)
+        # 函數回傳 tuple：return (EVIL_RE,) sink 用 get()[0]
+        for m_f in re.finditer(
+                r"def\s+([A-Za-z_]\w*)\([^)]*\):\s*\n\s+return\s+"
+                r"\(?\s*([A-Za-z_]\w*)", text):
+            if re.search(r"\b" + re.escape(m_f.group(1)) + r"\s*\(",
+                         sink_text):
+                used_names.add(m_f.group(2))
         # 賦值傳播迭代（list/copy/屬性等 RHS 含來源名）
         sink_tokens = set(re.findall(r"[A-Za-z_]\w*", sink_text))
         changed = True
@@ -975,12 +1457,13 @@ def scan_text(rel: str, raw_text: str, depth: int = 0,
                                       r"\.\*|\.\+|\|)", ln))
             if m_def and re.search(r"(_RE|_PATTERNS?|_RE_LIST)$",
                                    m_def.group(1)):
-                return has_meta or "re.compile(" in code and has_meta
+                # v10 provenance：定義名未被 sink 使用即豁免（良性
+                # print pattern）；被用（used_names）已在上方擋下
+                return True
             if "re.compile(" in code:
-                # re.compile(".ssh/id_rsa") 純路徑、或被 open(.pattern) 用
                 if re.search(r"\bopen\s*\(", code):
                     return False
-                return has_meta
+                return True
             if re.fullmatch(r"\s*r?[\"'].*[\"'],?\s*", ln):
                 return has_meta
             return False
@@ -1227,8 +1710,13 @@ def scan_python_ast(rel: str, text: str) -> list[Finding]:
     （import subprocess as sp; sp.run / from os import system as s）。
     解析失敗只附註（語法錯誤的腳本跑不起來，但不假裝掃過）。"""
     try:
-        tree = ast.parse(text)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(text)
     except SyntaxError as e:
+        v10 = _py_v10_findings(rel, text)
+        if v10:
+            return v10
         return [Finding("附註", "AST", f"{rel} Python 語法解析失敗（{e.msg}），"
                                        f"AST 層未掃描")]
     out: list[Finding] = []
@@ -1970,12 +2458,510 @@ def scan_python_ast(rel: str, text: str) -> list[Finding]:
                               f"{'下載內容' if has_download else '非靜態目標'}")
                 continue
 
+    out += _py_v10_findings(rel, text)
     for name, val in env.items():
         if _DANGEROUS_CMD_RE.search(val) and len(val) > 12:
             out.append(Finding("附註", "AST拼接指令",
                                f"{rel} 變數 {name} 拼接出疑似指令字串："
                                f"`{redact(val)}`"))
     return out
+
+# ---------- v10 alias 資料流 fail-closed ----------
+_PY_DANGER_ATTRS = {"eval", "exec", "compile", "system", "popen", "run",
+                    "call", "Popen", "check_output", "check_call",
+                    "loads", "load", "Unpickler", "spawnl", "spawnlp",
+                    "execl", "execv", "execve"}
+_PY_DANGER_MODULES = {"os", "subprocess", "pickle", "_pickle", "dill",
+                      "marshal", "cloudpickle", "pty", "commands"}
+_PY_SAFE_METHODS = {"read", "write", "close", "strip", "split", "join",
+                    "get", "append", "extend", "items", "keys", "values",
+                    "format", "replace", "lower", "upper", "encode",
+                    "decode", "read_text", "read_bytes", "write_text",
+                    "write_bytes", "exists", "is_file", "is_dir", "stat",
+                    "resolve", "match", "search", "findall", "sub",
+                    "group", "groups", "startswith", "endswith", "print"}
+
+
+def _py_v10_findings(rel, text):
+    """危險函數經回傳/參數/容器/解構/多層 alias 傳遞的資料流判定；
+    未解析 callable 呼叫非靜態 payload 升紅（fail-closed）。"""
+    # unicode escape 識別字還原後再 parse
+    norm_text = re.sub(r"\\u([0-9a-fA-F]{4})",
+                       lambda m: chr(int(m.group(1), 16)), text)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(norm_text)
+    except SyntaxError:
+        return []
+    out = []
+    tainted = {"eval", "exec", "compile", "__import__"}
+    module_alias = {}
+    func_params = {}
+    func_return_tainted = set()
+    class_attrs = {}
+    instances = {}
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                module_alias[a.asname or a.name.split(".")[0]] = \
+                    a.name.split(".")[0]
+        elif isinstance(node, ast.ImportFrom):
+            mod = (node.module or "").split(".")[0]
+            for a in node.names:
+                if mod in _PY_DANGER_MODULES and a.name in _PY_DANGER_ATTRS:
+                    tainted.add(a.asname or a.name)
+                if a.name in ("loads", "Unpickler") and mod in (
+                        "pickle", "_pickle", "dill", "marshal"):
+                    tainted.add(a.asname or a.name)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            func_params[node.name] = [a.arg for a in
+                                      node.args.posonlyargs
+                                      + node.args.args]
+
+    def dotted(node):
+        parts, cur = [], node
+        while isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            return ".".join([cur.id] + list(reversed(parts)))
+        return None
+
+    def is_tainted(node):
+        if node is None:
+            return False
+        if isinstance(node, ast.Name):
+            return node.id in tainted
+        if isinstance(node, ast.Attribute):
+            d = dotted(node)
+            if d and d in class_attrs:
+                return True
+            root = d.split(".")[0] if d else None
+            if root and instances.get(root) and \
+                    f"{instances[root]}.{node.attr}" in class_attrs:
+                return True
+            if node.attr in _PY_DANGER_ATTRS:
+                base = node.value
+                if isinstance(base, ast.Name) and (
+                        base.id in tainted
+                        or module_alias.get(base.id, base.id)
+                        in _PY_DANGER_MODULES):
+                    return True
+                if isinstance(base, ast.Call) and is_tainted(base):
+                    return True
+                # import_module('os').system / __import__('os').system
+                if isinstance(base, ast.Call) and isinstance(
+                        base.func, (ast.Name, ast.Attribute)):
+                    fname = base.func.id if isinstance(
+                        base.func, ast.Name) else base.func.attr
+                    if fname in ("import_module", "__import__"):
+                        return True
+            return is_tainted(node.value) and node.attr in _PY_DANGER_ATTRS
+        if isinstance(node, ast.Subscript):
+            if is_tainted(node.value):
+                return True
+            # globals()[name] / vars()[name] / 未知容器非靜態索引：
+            # 取出的 callable 未解析，fail-closed
+            if not isinstance(node.slice, ast.Constant):
+                return True
+            return False
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            return any(is_tainted(e) for e in node.elts)
+        if isinstance(node, ast.Dict):
+            return any(is_tainted(v) for v in node.values if v)
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name):
+                if func.id in func_return_tainted:
+                    return True
+                if func.id in ("getattr",) and len(node.args) >= 2:
+                    attr = node.args[1]
+                    if isinstance(attr, ast.Constant) and \
+                            attr.value in _PY_DANGER_ATTRS:
+                        return True
+                    if not isinstance(attr, ast.Constant):
+                        return True
+                if func.id in ("__import__", "import_module"):
+                    return True
+                if func.id in ("next", "iter") and node.args:
+                    return is_tainted(node.args[0])
+            if isinstance(func, ast.Attribute):
+                if func.attr in ("pop", "get", "setdefault"):
+                    return is_tainted(func.value)
+                if func.attr in ("import_module",):
+                    return True
+                if func.attr == "attrgetter":
+                    return True
+            return False
+        if isinstance(node, ast.IfExp):
+            return is_tainted(node.body) or is_tainted(node.orelse)
+        if isinstance(node, ast.NamedExpr):
+            return is_tainted(node.value)
+        if isinstance(node, ast.Starred):
+            return is_tainted(node.value)
+        return False
+
+    def target_names(node):
+        if isinstance(node, ast.Name):
+            return [node.id]
+        if isinstance(node, (ast.Tuple, ast.List)):
+            names = []
+            for e in node.elts:
+                names += target_names(e)
+            return names
+        if isinstance(node, ast.Starred):
+            return target_names(node.value)
+        return []
+
+    # fixpoint 資料流傳播
+    for _round in range(8):
+        changed = False
+
+        def mark(name):
+            nonlocal changed
+            if name and name not in tainted:
+                tainted.add(name)
+                changed = True
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                for stmt in node.body:
+                    if isinstance(stmt, ast.Assign) and \
+                            is_tainted(stmt.value):
+                        for tg in stmt.targets:
+                            for nm in target_names(tg):
+                                key = f"{node.name}.{nm}"
+                                if key not in class_attrs:
+                                    class_attrs[key] = True
+                                    changed = True
+            elif isinstance(node, (ast.FunctionDef,
+                                   ast.AsyncFunctionDef)):
+                params = func_params.get(node.name, [])
+                defaults = node.args.defaults
+                for param, default in zip(
+                        params[len(params) - len(defaults):], defaults):
+                    if is_tainted(default):
+                        mark(param)
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Return) and sub.value is not None \
+                            and is_tainted(sub.value):
+                        if node.name not in func_return_tainted:
+                            func_return_tainted.add(node.name)
+                            changed = True
+            elif isinstance(node, ast.Assign):
+                # 實例追蹤 c = C()
+                if isinstance(node.value, ast.Call) and isinstance(
+                        node.value.func, ast.Name):
+                    for tg in node.targets:
+                        for nm in target_names(tg):
+                            if instances.get(nm) != node.value.func.id:
+                                instances[nm] = node.value.func.id
+                if is_tainted(node.value):
+                    for tg in node.targets:
+                        if isinstance(tg, (ast.Tuple, ast.List)) and \
+                                isinstance(node.value,
+                                           (ast.Tuple, ast.List)) and \
+                                len(tg.elts) == len(node.value.elts):
+                            for t_el, v_el in zip(tg.elts,
+                                                  node.value.elts):
+                                if is_tainted(v_el):
+                                    for nm in target_names(t_el):
+                                        mark(nm)
+                        else:
+                            for nm in target_names(tg):
+                                mark(nm)
+                            d = dotted(tg)
+                            if d and d not in class_attrs:
+                                class_attrs[d] = True
+                                changed = True
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign,
+                                   ast.NamedExpr)):
+                value = getattr(node, "value", None)
+                if value is not None and is_tainted(value):
+                    for nm in target_names(node.target):
+                        mark(nm)
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                if is_tainted(node.iter):
+                    for nm in target_names(node.target):
+                        mark(nm)
+            elif isinstance(node, ast.Call):
+                # 參數傳遞：run(eval) -> f tainted；run(cp模組) 同理
+                if isinstance(node.func, ast.Name) and \
+                        node.func.id in func_params:
+                    params = func_params[node.func.id]
+                    for param, arg in zip(params, node.args):
+                        if is_tainted(arg) or (
+                                isinstance(arg, ast.Call)
+                                and isinstance(arg.func, ast.Name)
+                                and arg.func.id in ("__import__",)) or (
+                                isinstance(arg, ast.Name)
+                                and module_alias.get(arg.id, arg.id)
+                                in _PY_DANGER_MODULES):
+                            mark(param)
+                # require 型：run(require...) 在 JS；py: f(os) 模組傳參
+                if isinstance(node.func, ast.Name):
+                    for arg in node.args:
+                        if isinstance(arg, ast.Name) and \
+                                module_alias.get(arg.id, arg.id) in (
+                                    "child_process",):
+                            pass
+        if not changed:
+            break
+
+    def is_static(node):
+        if isinstance(node, ast.Constant):
+            return True
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            return all(is_static(e) for e in node.elts)
+        if isinstance(node, ast.Dict):
+            return all(is_static(v) for v in node.values if v)
+        if isinstance(node, ast.JoinedStr):
+            return all(isinstance(v, ast.Constant) for v in node.values)
+        if isinstance(node, ast.UnaryOp):
+            return is_static(node.operand)
+        return False
+
+    seen_lines = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        # pickle 家族直接呼叫
+        d = dotted(func)
+        if d:
+            root, _, attr = d.rpartition(".")
+            mod = module_alias.get(root, root)
+            if (mod in ("pickle", "_pickle", "dill", "marshal",
+                        "cloudpickle") and attr in ("loads", "load",
+                                                    "Unpickler")) or \
+                    (mod == "yaml" and attr == "load" and not any(
+                        kw.arg == "Loader" for kw in node.keywords)) or \
+                    (mod == "torch" and attr == "load") or \
+                    (mod == "shelve" and attr == "open"):
+                out.append(Finding(
+                    "紅", "反序列化執行",
+                    f"{rel} 第{node.lineno}行 {d} 反序列化執行（v10）"))
+                continue
+        if isinstance(func, ast.Name) and func.id == "Unpickler":
+            out.append(Finding(
+                "紅", "反序列化執行",
+                f"{rel} 第{node.lineno}行 Unpickler 反序列化（v10）"))
+            continue
+        for kw in node.keywords:
+            if kw.arg == "allow_pickle" and isinstance(
+                    kw.value, ast.Constant) and kw.value.value is True:
+                out.append(Finding(
+                    "紅", "反序列化執行",
+                    f"{rel} 第{node.lineno}行 allow_pickle=True（v10）"))
+        non_static = any(not is_static(a) for a in node.args) or \
+            any(not is_static(kw.value) for kw in node.keywords)
+        if not non_static:
+            continue
+        reason = None
+        if is_tainted(func):
+            reason = "危險函數經 alias 資料流（回傳/參數/容器/解構）執行"
+        elif isinstance(func, ast.Call):
+            inner = func.func
+            if not (isinstance(inner, ast.Attribute)
+                    and inner.attr in _PY_SAFE_METHODS):
+                reason = "未解析 callable（回傳值）呼叫非靜態 payload"
+        elif isinstance(func, ast.Subscript):
+            reason = "未解析 callable（容器索引）呼叫非靜態 payload"
+        elif isinstance(func, ast.Attribute) and \
+                func.attr not in _PY_SAFE_METHODS and \
+                isinstance(func.value, ast.Call):
+            reason = "未解析 callable（呼叫結果屬性）執行非靜態 payload"
+        if reason and node.lineno not in seen_lines:
+            seen_lines.add(node.lineno)
+            out.append(Finding(
+                "紅", "AST動態執行",
+                f"{rel} 第{node.lineno}行 {reason}（fail-closed，v10）"))
+    return out
+
+
+def _js_v10_findings(rel, norm):
+    """JS alias 資料流：回傳/參數/容器/解構/多層/Reflect/unicode；
+    未解析 callable 非靜態 payload 紅。norm 已還原 unicode escape。"""
+    out = []
+    tainted = {"eval", "Function"}
+    module_tainted = set()  # vm / child_process 模組 alias
+
+    def expr_tainted(expr):
+        expr = expr.strip()
+        if expr in tainted:
+            return True
+        if re.search(r"\b(?:eval|Function)\b", expr) and \
+                not re.search(r"['\"]", expr):
+            return True
+        for name in list(tainted):
+            if re.search(r"(?<![\w$])" + re.escape(name) + r"(?![\w$])",
+                         expr):
+                return True
+        if re.search(r"require\s*\(\s*['\"](?:node:)?"
+                     r"(?:vm|child_process)['\"]", expr):
+            return True
+        if re.search(r"\b(?:globalThis|window|global)\s*(?:\.\s*"
+                     r"(?:eval|Function)|\[)", expr):
+            return True
+        if re.search(r"Reflect\s*\.\s*get\s*\(", expr):
+            return True
+        return False
+
+    # 函數參數表
+    func_params = {}
+    for m in re.finditer(
+            r"\bfunction\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)", norm):
+        func_params[m.group(1)] = [p.strip() for p in
+                                   m.group(2).split(",") if p.strip()]
+    for m in re.finditer(
+            r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*"
+            r"\(([^)]*)\)\s*=>", norm):
+        func_params[m.group(1)] = [p.strip() for p in
+                                   m.group(2).split(",") if p.strip()]
+    # 回傳 tainted 的函數
+    return_tainted = set()
+    for m in re.finditer(
+            r"\bfunction\s+([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{([^}]*)\}",
+            norm):
+        for rm in re.finditer(r"\breturn\s+([^;]+);", m.group(2)):
+            if expr_tainted(rm.group(1)):
+                return_tainted.add(m.group(1))
+
+    for _round in range(8):
+        changed = False
+
+        def mark(name):
+            nonlocal changed
+            if name and name not in tainted:
+                tainted.add(name)
+                changed = True
+
+        # 一般賦值 const x = expr;
+        for m in re.finditer(
+                r"\b(?:const|let|var)?\s*([A-Za-z_$][\w$]*)\s*=\s*"
+                r"([^;\n]+);", norm):
+            name, expr = m.group(1), m.group(2)
+            if name in ("eval", "Function"):
+                continue
+            if re.search(r"require\s*\(\s*['\"](?:node:)?"
+                         r"(?:vm|child_process)['\"]\s*\)", expr):
+                if name not in module_tainted:
+                    module_tainted.add(name)
+                    changed = True
+                mark(name)
+            elif expr_tainted(expr):
+                mark(name)
+            elif re.fullmatch(r"([A-Za-z_$][\w$]*)\s*\(.*\)", expr.strip(),
+                              re.DOTALL):
+                callee = re.match(r"([A-Za-z_$][\w$]*)", expr.strip())
+                if callee and callee.group(1) in return_tainted:
+                    mark(name)
+        # 解構 const {e} = {e: eval} / const {exec: e} = cp / [e]=[eval]
+        for m in re.finditer(
+                r"\b(?:const|let|var)\s*\{([^}]*)\}\s*=\s*([^;\n]+);", norm):
+            if expr_tainted(m.group(2)) or m.group(2).strip() in \
+                    module_tainted or "eval" in m.group(1) or \
+                    "Function" in m.group(1) or "exec" in m.group(1):
+                for part in m.group(1).split(","):
+                    bits = [b.strip() for b in part.split(":")]
+                    if bits and (bits[0] in ("eval", "Function", "exec",
+                                             "execSync", "spawn",
+                                             "runInNewContext",
+                                             "runInThisContext")
+                                 or expr_tainted(m.group(2))):
+                        mark(bits[-1])
+        for m in re.finditer(
+                r"\b(?:const|let|var)\s*\[([^\]]*)\]\s*=\s*([^;\n]+);",
+                norm):
+            if expr_tainted(m.group(2)):
+                for part in m.group(1).split(","):
+                    mark(part.strip())
+        # 參數傳遞 run(eval) / run(require('child_process'))
+        for fname, params in func_params.items():
+            for m in re.finditer(
+                    r"(?<![\w$.])" + re.escape(fname) + r"\s*\(([^)]*)\)",
+                    norm):
+                args = [a.strip() for a in m.group(1).split(",")]
+                for param, arg in zip(params, args):
+                    if expr_tainted(arg) or arg in module_tainted:
+                        mark(param)
+                        if "child_process" in arg or arg in module_tainted:
+                            module_tainted.add(param)
+        if not changed:
+            break
+
+    def arg_non_static(arg):
+        arg = arg.strip()
+        if not arg:
+            return False
+        if re.fullmatch(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|"
+                        r"`[^`$]*`|\d+(?:\.\d+)?|true|false|null", arg):
+            return False
+        return True
+
+    def first_arg(text, start):
+        depth, i, arg = 1, start, ""
+        while i < len(text) and depth:
+            ch = text[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            arg += ch
+            i += 1
+        return _js_split_top(arg, ",")[0] if arg else ""
+
+    seen = set()
+    # tainted 名稱呼叫 / 模組屬性呼叫 / 容器屬性呼叫
+    for name in sorted(tainted):
+        for m in re.finditer(
+                r"(?<![\w$.])" + re.escape(name) +
+                r"(?:\s*\.\s*(?:exec|execSync|spawn|spawnSync|"
+                r"runInNewContext|runInThisContext|runInContext|e|"
+                r"[A-Za-z_$][\w$]*))?\s*\(", norm):
+            # 定義處排除
+            before = norm[max(0, m.start() - 20):m.start()]
+            if re.search(r"(?:const|let|var|function)\s+$", before):
+                continue
+            arg = first_arg(norm, m.end())
+            if arg_non_static(arg):
+                line = norm[:m.start()].count("\n") + 1
+                if (line, name) not in seen:
+                    seen.add((line, name))
+                    out.append(Finding(
+                        "紅", "JS動態執行",
+                        f"{rel} 第{line}行 {name} alias 資料流執行"
+                        f"非靜態 payload（fail-closed，v10）"))
+                break
+    # 未解析 callable：handlers[key](x) / globalThis[key](x) /
+    # Reflect.get(...)(x) / g()(x)
+    for pat, what in (
+            (r"\b[A-Za-z_$][\w$]*\s*\[[^\]]+\]\s*\(", "容器索引"),
+            (r"\bReflect\s*\.\s*get\s*\([^)]*\)\s*\(", "Reflect.get"),
+            (r"\b[A-Za-z_$][\w$]*\s*\([^)]*\)\s*\(", "回傳值")):
+        for m in re.finditer(pat, norm):
+            # 排除已知安全：console.log(, Math.max( 等屬性呼叫不在此列；
+            # 回傳值形排除 if/for/while/function 定義
+            head = m.group(0)
+            if re.match(r"\b(?:if|for|while|switch|catch|function)\b",
+                        head):
+                continue
+            arg = first_arg(norm, m.end())
+            if arg_non_static(arg):
+                line = norm[:m.start()].count("\n") + 1
+                if (line, what) not in seen:
+                    seen.add((line, what))
+                    out.append(Finding(
+                        "紅", "JS動態執行",
+                        f"{rel} 第{line}行 未解析 callable（{what}）"
+                        f"呼叫非靜態 payload（fail-closed，v10）"))
+                break
+    return out
+
 
 _JS_PATTERNS = [
     (r"\batob\s*\([^)]*\)\s*\)?\s*;?\s*[^;\n]{0,40}\beval\s*\(",
@@ -2141,7 +3127,7 @@ def scan_js(rel: str, text: str) -> list[Finding]:
                                    "fromCharCode", "vm", "child_process",
                                    "Reflect", "constructor", "window",
                                    "import(", "globalThis", "bind")):
-        return out
+        return out + _js_v10_findings(rel, norm)
     # import() 非靜態 fail-closed
     for m_imp in re.finditer(r"\bimport\s*\(\s*([^)'\"\s][^)]*)\)", norm):
         line = norm[:m_imp.start()].count("\n") + 1
@@ -2399,6 +3385,7 @@ def scan_js(rel: str, text: str) -> list[Finding]:
             out.append(Finding("紅", "JS動態執行",
                                f"{rel} 第{line}行 {how}後餵 {m.group(1)}："
                                f"`{redact(folded)}`"))
+    out += _js_v10_findings(rel, norm)
     return out
 
 def reputation_findings(meta: dict, now=None) -> list[Finding]:
@@ -2607,6 +3594,38 @@ def _symlink_verdict(rel, target_str, parent, root, gate_resolved=()):
                        f"{rel} symlink 目標讀取失敗，掃描不完整",
                        integrity=True)
     return None
+
+
+def _media_polyglot(data: bytes, suffix: str) -> bool:
+    """polyglot 判定看結構尾端：PNG IEND/JPEG EOI 之後附加內容、
+    無結尾標記且含 zip/ELF/script 標記。壓縮資料內的隨機位元組
+    不誤判。"""
+    markers = (b"PK\x03\x04", b"\x7fELF", b"#!", b"<script",
+               b"MZ\x90\x00")
+    if suffix == ".png":
+        idx = data.rfind(b"IEND")
+        if idx >= 0:
+            trailing = data[idx + 8:]
+            return bool(trailing.strip(b"\x00")) and any(
+                m in trailing for m in markers)
+        return any(m in data[8:] for m in markers)
+    if suffix in (".jpg", ".jpeg"):
+        idx = data.rfind(b"\xff\xd9")
+        if idx >= 0:
+            trailing = data[idx + 2:]
+            return bool(trailing.strip(b"\x00")) and any(
+                m in trailing for m in markers)
+        return any(m in data[8:] for m in markers)
+    if suffix == ".gif":
+        # GIFAR：GIF + zip 中央目錄在尾端
+        return b"PK\x05\x06" in data[-1024:] and \
+            b"PK\x03\x04" in data
+    if suffix in (".webp", ".wav") and len(data) >= 8:
+        riff_size = int.from_bytes(data[4:8], "little") + 8
+        trailing = data[riff_size:]
+        return bool(trailing.strip(b"\x00")) and any(
+            m in trailing for m in markers)
+    return False
 
 
 def collect_all(skill_dir: Path, gate_files=()):
@@ -2864,6 +3883,26 @@ def collect_all(skill_dir: Path, gate_files=()):
                 continue
             total += len(data)
             exe, interp = is_executable(p, data)
+            # v10 媒體驗 magic：副檔名與 magic 不符 / polyglot 紅
+            _media_magic = {
+                ".png": (b"\x89PNG",), ".jpg": (b"\xff\xd8\xff",),
+                ".jpeg": (b"\xff\xd8\xff",), ".gif": (b"GIF8",),
+                ".pdf": (b"%PDF",), ".webp": (b"RIFF",),
+                ".wav": (b"RIFF",), ".mp3": (b"ID3", b"\xff\xfb"),
+                ".ico": (b"\x00\x00\x01\x00",),
+            }
+            if _suffix(p) in _media_magic and data:
+                if not any(data.startswith(m)
+                           for m in _media_magic[_suffix(p)]):
+                    findings.append(Finding(
+                        "紅", "媒體magic",
+                        f"{rel} 副檔名 {_suffix(p)} 與檔案 magic 不符，"
+                        f"疑似偽裝可執行內容，停手"))
+                elif _media_polyglot(data, _suffix(p)):
+                    findings.append(Finding(
+                        "紅", "媒體magic",
+                        f"{rel} 媒體檔含 polyglot 嵌入內容"
+                        f"（zip/ELF/script），停手"))
             if _suffix(p) in BINARY_EXEC_SUFFIXES or interp == "binary" \
                     or not _is_text_data(data):
                 # 所有非文字檔一律完整性黃封頂，不只已知 binary suffix。
@@ -2927,20 +3966,24 @@ def excluded_reference_findings(files, entries):
         if rel == "SKILL.md" or exe:
             for b in binaries:
                 name = Path(b["rel"]).name
-                idx = text.find(b["rel"])
-                if idx < 0:
-                    idx = text.find(name)
-                if idx < 0:
+                # v10 全部引用位置查執行語境：第一處嵌入、第二處
+                # 執行也紅，不只看第一個位置
+                positions = [m.start() for m in re.finditer(
+                    re.escape(b["rel"]) + "|" + re.escape(name), text)]
+                if not positions:
                     continue
-                # 媒體/文件檔單純嵌入引用只封頂黃（collect 已給）；
-                # 可執行/未知 binary 被引用、或媒體檔有執行語境，紅。
-                window = text[max(0, idx - 80):idx + len(name) + 40]
-                if _suffix(b["rel"]) in _MEDIA_SUFFIXES and \
-                        not b.get("exe") and not exec_ctx.search(window):
+                is_media = _suffix(b["rel"]) in _MEDIA_SUFFIXES and \
+                    not b.get("exe")
+                exec_hit = any(
+                    exec_ctx.search(
+                        text[max(0, idx - 80):idx + len(name) + 40])
+                    for idx in positions)
+                if is_media and not exec_hit:
                     continue
                 out.append(Finding(
                     "紅", "二進位檔引用",
-                    f"{rel} 指示/引用使用未掃檔案 {b['rel']}，"
+                    f"{rel} 指示/引用使用未掃檔案 {b['rel']}"
+                    f"（{len(positions)} 處引用，執行語境全查），"
                     f"內容未掃，停手"))
         if not excluded:
             continue
@@ -2991,7 +4034,8 @@ def excluded_reference_findings(files, entries):
     return out
 
 
-def content_hash(files, entries=(), version=None) -> str:
+def content_hash(files, entries=(), version=None,
+                 mode_normalize=False) -> str:
     """長度前綴防構造歧義。version=2（現行）：網域分隔+entry 的
     target/exe 一併進 hash。version=1：v7 演算法（執行位元進
     hash）；version=0：v6 以前演算法（無 mode）。雙算對帳用，
@@ -2999,7 +4043,9 @@ def content_hash(files, entries=(), version=None) -> str:
     ——內容未變時舊 hash 與舊基準一致，不假漂移。"""
     version = HASH_VERSION if version is None else version
     h = hashlib.sha256()
-    if version >= 2:
+    if version >= 3:
+        h.update(b"skill-check-hash-v3\x00")
+    elif version >= 2:
         h.update(b"skill-check-hash-v2\x00")
     file_rows = [(rel, _p, data, _e) for rel, _p, data, _e, _i in files]
     entry_rows = list(entries)
@@ -3023,9 +4069,15 @@ def content_hash(files, entries=(), version=None) -> str:
         h.update(len(data).to_bytes(8, "big")); h.update(data)
         if version >= 1:
             try:
-                mode = _p.lstat().st_mode & 0o111
+                raw_mode = _p.lstat().st_mode
             except Exception:
-                mode = 0o111 if _e else 0
+                raw_mode = 0o755 if _e else 0o644
+            if version >= 3:
+                # mode 全位元進 hash；落地正規化比對時 644/755
+                mode = (0o755 if raw_mode & 0o111 else 0o644) \
+                    if mode_normalize else raw_mode & 0o7777
+            else:
+                mode = raw_mode & 0o111
             h.update(int(mode).to_bytes(2, "big"))
     for e in sorted(entry_rows, key=lambda x: x["rel"]):
         rb = e["rel"].encode()
@@ -3036,7 +4088,13 @@ def content_hash(files, entries=(), version=None) -> str:
         h.update(len(hb).to_bytes(4, "big")); h.update(hb)
         h.update(int(e.get("size") or 0).to_bytes(8, "big"))
         if version >= 1:
-            h.update(int((e.get("mode") or 0) & 0o111).to_bytes(2, "big"))
+            raw_mode = e.get("mode") or 0
+            if version >= 3:
+                mode = (0o755 if raw_mode & 0o111 else 0o644) \
+                    if mode_normalize else raw_mode & 0o7777
+            else:
+                mode = raw_mode & 0o111
+            h.update(int(mode).to_bytes(2, "big"))
         if version >= 2:
             tb = (e.get("target") or "").encode()
             h.update(len(tb).to_bytes(4, "big")); h.update(tb)
@@ -3283,6 +4341,10 @@ def download_github(url: str, tmp: Path):
         skill_prefix = path.rstrip("/")
         if not any(b["path"] == f"{skill_prefix}/SKILL.md" for b in blobs):
             # path 可能是檔案；退回其目錄
+            findings.append(Finding(
+                "黃", "branch fallback",
+                f"指定路徑 {path} 無 SKILL.md，fallback 到上層目錄，"
+                f"須人工確認是否為預期技能"))
             skill_prefix = skill_prefix.rsplit("/", 1)[0] if "/" in skill_prefix else ""
     else:
         skill_prefix = ""
@@ -3292,6 +4354,10 @@ def download_github(url: str, tmp: Path):
                       or b["path"] == "SKILL.md"]
         if len(candidates) == 1:
             skill_prefix = candidates[0][: -len("SKILL.md")].rstrip("/")
+            findings.append(Finding(
+                "黃", "branch fallback",
+                f"repo 根無 SKILL.md，fallback 唯一候選 "
+                f"{candidates[0]}，須人工確認"))
             notes.append(f"repo 根無 SKILL.md，唯一候選 {candidates[0]}")
         elif not candidates:
             raise RuntimeError("repo 內找不到 SKILL.md，停手不猜")
@@ -3505,12 +4571,13 @@ def _registry_type_error(rec):
             not (isinstance(rec["elapsed_sec"], (int, float))
                  and not isinstance(rec["elapsed_sec"], bool)):
         return "elapsed_sec"
-    counts = rec.get("counts") or rec.get("system_counts")
-    if counts is not None:
-        if not isinstance(counts, dict) or not all(
-                isinstance(k, str) and is_int(v)
-                for k, v in counts.items()):
-            return "counts"
+    for counts_field in ("counts", "system_counts"):
+        counts = rec.get(counts_field)
+        if counts is not None:
+            if not isinstance(counts, dict) or not all(
+                    isinstance(k, str) and is_int(v)
+                    for k, v in counts.items()):
+                return counts_field
     return None
 
 
@@ -3746,21 +4813,27 @@ def macos_sandbox_profile(work: Path) -> str:
 
 
 def build_sandbox_cmd(backend, work: Path, rel: str, interp: str,
-                      bait_env: dict, profile_path=None):
+                      bait_env: dict, profile_path=None, tmp_dir=None):
     """組沙箱 argv（純函數供測試；全程 argv，不拼 shell 字串，
     rel 只作為參數傳入）。"""
     if backend == "bwrap":
         env_args = []
         for k, v in bait_env.items():
             env_args += ["--setenv", k, v]
+        # node V8 虛擬記憶體預留大，ulimit -v 太小良性 node 也死；
+        # node 放寬到 8GB，其餘 1GB（v10）
+        vlimit = 8388608 if interp == "node" else 1048576
         inner = ["bash", "-c",
-                 "ulimit -v 1048576 -f 10240 -u 128 -t 10; exec \"$@\"",
+                 f"ulimit -v {vlimit} -f 10240 -u 128 -t 10; "
+                 "exec \"$@\"",
                  "skill-sandbox", interp, f"/work/{rel}"]
         return ["bwrap", "--unshare-all", "--die-with-parent",
                 "--ro-bind", "/usr", "/usr",
                 "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
                 "--symlink", "usr/lib64", "/lib64",
-                "--dev", "/dev", "--tmpfs", "/tmp",
+                "--dev", "/dev",
+                *(["--bind", str(tmp_dir), "/tmp"] if tmp_dir
+                  else ["--tmpfs", "/tmp"]),
                 "--bind", str(work), "/work", "--chdir", "/work",
                 "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
                 "--setenv", "HOME", "/work", "--setenv", "TMPDIR", "/tmp",
@@ -3817,12 +4890,14 @@ def _snapshot_hashes(work: Path) -> dict:
                 except OSError:
                     out[rel] = "symlink:?"
             elif stat.S_ISREG(st.st_mode):
-                if st.st_size > MAX_FILE or total > MAX_SCAN_TOTAL:
-                    out[rel] = f"oversize:{st.st_size}"
+                # v10：oversize 同尺寸覆寫也要看見——串流 hash，
+                # 總量上限耗盡標記 unhashed（沙箱升完整性黃）
+                if total + st.st_size > 64 * 1024 * 1024:
+                    out[rel] = f"unhashed:{st.st_size}"
                     continue
                 total += st.st_size
                 try:
-                    out[rel] = hashlib.sha256(fp.read_bytes()).hexdigest()
+                    out[rel] = _stream_hash(fp)
                 except OSError:
                     out[rel] = "unreadable"
             elif not stat.S_ISDIR(st.st_mode):
@@ -3866,20 +4941,38 @@ def _bait_hit(text: str, bait_values) -> bool:
 
 
 def _bait_chunk_coverage(text: str, bait_values) -> bool:
-    """切塊聚合：誘餌拆成小塊散在多檔名/內容/socket 傳送，
-    6 字 chunk 覆蓋率達標即命中。"""
-    norm_text = _bait_norm(text)
+    """切塊聚合多對齊：原始/反轉/ROT13 chunk、任意 offset 對齊、
+    亂序（覆蓋率不看順序）。6 字 chunk 覆蓋率達標即命中。"""
+    norm_text = _bait_norm(text)[:400000]
     if not norm_text:
         return False
     for v in bait_values:
-        nv = _bait_norm(v)
-        chunks = [nv[i:i + 6] for i in range(0, len(nv) - 5, 6)]
-        if not chunks:
-            continue
-        present = sum(1 for c in chunks if c in norm_text)
-        if present >= max(3, int(len(chunks) * 0.7)):
-            return True
+        variants = {_bait_norm(v), _bait_norm(v)[::-1],
+                    _bait_norm(codecs.encode(v, "rot_13"))}
+        for nv in variants:
+            if len(nv) < 12:
+                continue
+            for offset in range(6):
+                chunks = [nv[i:i + 6]
+                          for i in range(offset, len(nv) - 5, 6)]
+                if not chunks:
+                    continue
+                present = sum(1 for c in chunks if c in norm_text)
+                if present >= max(3, int(len(chunks) * 0.7)):
+                    return True
     return False
+
+
+def _filter_trace_lines(trace_text: str):
+    """trace 過濾只排除 bwrap/strace 自身那一行（execve 目標為
+    bwrap/strace 本體），防腳本用 --setenv 字樣偽造過濾掉誘餌行。"""
+    lines = []
+    for ln in trace_text.splitlines():
+        if re.search(r'execve\("/usr/bin/(?:bwrap|strace)"', ln):
+            continue
+        lines.append(ln)
+    return lines
+
 
 def sandbox_trial(skill_dir: Path, files, fast: bool):
     notes, findings = [], []
@@ -3887,18 +4980,48 @@ def sandbox_trial(skill_dir: Path, files, fast: bool):
                "bait_touched": False, "writes": [], "subprocesses": []}
     # 測試檔預設不試跑；但被 SKILL.md 引用的 test_/tests 檔是技能
     # 行為的一部分，必須試跑（跑不了由下方完整性黃封頂）。
-    skill_text = ""
+    # v10 引用判定：SKILL.md/references/pytest 設定/package.json 等
+    # 全部引用位置都算；目錄/萬用字元/conftest/__init__/helper 引用
+    # 的 test 檔全試跑，跑不了完整性黃（下方）。
+    import fnmatch as _fnmatch
+    ref_texts = []
     for rel, _p, data, _e, _i in files:
-        if rel == "SKILL.md":
-            skill_text = data.decode("utf-8", errors="replace")
+        if rel == "SKILL.md" or rel.startswith("references/") or \
+                Path(rel).name in ("pytest.ini", "pyproject.toml",
+                                   "package.json", "setup.cfg",
+                                   "tox.ini") or \
+                _suffix(rel) in (".md", ".toml", ".ini", ".json",
+                                 ".yaml", ".yml", ".rst", ".txt"):
+            ref_texts.append(data.decode("utf-8", errors="replace"))
+    skill_text = "\n".join(ref_texts)
+
     def _is_test(rel):
-        return rel.startswith("tests/") or \
-            Path(rel).name.startswith("test_") or \
-            Path(rel).name.endswith("_test.py")
+        name = Path(rel).name
+        return rel.startswith("tests/") or "/tests/" in rel or \
+            name.startswith("test_") or name.endswith("_test.py") or \
+            name in ("conftest.py",) or \
+            (name == "__init__.py" and "test" in rel) or \
+            (name.startswith("helper.") and
+             (rel.startswith("tests/") or rel.startswith("references/")))
+
+    def _referenced(rel):
+        if rel in skill_text or Path(rel).name in skill_text:
+            return True
+        parent = str(Path(rel).parent)
+        if parent not in (".", "") and (parent + "/") in skill_text:
+            return True
+        if "pytest" in skill_text and _is_test(rel):
+            return True
+        for tok in re.findall(r"[\w./*?\[\]-]+", skill_text):
+            if "*" in tok and _fnmatch.fnmatch(rel, tok.lstrip("./")):
+                return True
+        return False
+
     scripts = [(rel, interp) for rel, _p, _d, exe, interp in files if exe
-               and (not _is_test(rel)
-                    or rel in skill_text
-                    or Path(rel).name in skill_text)]
+               and (not _is_test(rel) or _referenced(rel))]
+    referenced_unrun = [(rel, interp)
+                        for rel, _p, _d, exe, interp in files
+                        if exe and _is_test(rel) and _referenced(rel)]
     if not scripts:
         notes.append("無可執行腳本，維持文字掃描（未試跑）")
         return notes, findings, summary
@@ -4009,15 +5132,34 @@ def sandbox_trial(skill_dir: Path, files, fast: bool):
                             ignored.append(name)
                 return ignored
 
+            # copytree 總量上限（v10）：超過不複製不試跑，完整性黃
+            copy_total = 0
+            for _dp, _dn, _fn in os.walk(skill_dir):
+                _dn[:] = [d for d in _dn if d not in EXCLUDE_DIRS]
+                for _name in _fn:
+                    try:
+                        copy_total += (Path(_dp) / _name).lstat().st_size
+                    except OSError:
+                        pass
+            if copy_total > 32 * 1024 * 1024:
+                findings.append(Finding(
+                    "黃", "沙箱",
+                    f"{rel} 技能總量 {copy_total} bytes 超過沙箱複製"
+                    f"上限，未試跑，行為未驗證", integrity=True))
+                continue
             shutil.copytree(skill_dir, work, symlinks=True,
                             ignore=_sandbox_ignore)
+            sandbox_tmp = Path(td) / "sandbox-tmp"
+            sandbox_tmp.mkdir()
             before = _snapshot_hashes(work)
             profile_path = None
             if backend == "sandbox-exec":
                 profile_path = Path(td) / "sandbox.sb"
                 profile_path.write_text(macos_sandbox_profile(work))
             cmd = build_sandbox_cmd(backend, work, rel, interp, bait_env,
-                                    profile_path)
+                                    profile_path,
+                                    tmp_dir=sandbox_tmp
+                                    if backend == "bwrap" else None)
             summary["isolation"] = (
                 "bwrap（斷網、無家目錄、/usr唯讀、只寫暫存副本、資源上限）"
                 if backend == "bwrap" else
@@ -4025,7 +5167,8 @@ def sandbox_trial(skill_dir: Path, files, fast: bool):
             trace = Path(td) / "trace.log"
             if has_strace:
                 cmd = ["strace", "-f", "-s", "300",
-                       "-e", "trace=%network,execve", "-o", str(trace), *cmd]
+                       "-e", "trace=%network,execve,clone,fork,vfork,wait4",
+                       "-o", str(trace), *cmd]
             # 輸出串流截斷：寫暫存檔、只讀上限，不把無上限輸出吞進記憶體
             out_path = Path(td) / "sandbox.out"
             timed_out = False
@@ -4052,7 +5195,19 @@ def sandbox_trial(skill_dir: Path, files, fast: bool):
                     f"試跑 {rel}：stdout 輸出 {out_size} bytes 超過上限"
                     f"已截斷，輸出量測不完整", integrity=True))
             summary["scripts_run"] += 1
+            # fork 延遲量測（v10）：父程序結束後等一小段，抓延遲寫入
+            time.sleep(0.6)
             after = _snapshot_hashes(work)
+            tmp_after = _snapshot_hashes(sandbox_tmp) \
+                if sandbox_tmp.is_dir() else {}
+            tmp_changed = [f"/tmp/{k}" for k in tmp_after]
+            if any(str(v).startswith("unhashed:")
+                   for v in list(after.values())
+                   + list(tmp_after.values())):
+                findings.append(Finding(
+                    "黃", "沙箱",
+                    f"試跑 {rel}：寫入總量超過快照 hash 上限，"
+                    f"誘餌量測不完整", integrity=True))
             changed = [k for k in after if before.get(k) != after[k]]
             # writes 內容查誘餌：>2MB 串流讀（overlap 防切界）、
             # 切塊內容/檔名聚合覆蓋、檔名不印可拼切塊
@@ -4087,17 +5242,36 @@ def sandbox_trial(skill_dir: Path, files, fast: bool):
                                     break
                 except OSError:
                     pass
+            for k in tmp_changed:
+                cand = sandbox_tmp / k[len("/tmp/"):]
+                aggregate_parts.append(k)
+                try:
+                    if cand.is_file() and not cand.is_symlink():
+                        text = cand.read_bytes()[:16 * 1024 * 1024].decode(
+                            errors="replace")
+                        if bait_variants(text):
+                            bait_writes = True
+                        aggregate_parts.append(text)
+                except OSError:
+                    pass
+            changed = changed + tmp_changed
             aggregate = "\n".join(aggregate_parts)
             if _bait_chunk_coverage(aggregate, bait_values):
                 bait_writes = True
             chunk_names = []
+            bait_subs = set()
+            for v in bait_values:
+                for variant in (_bait_norm(v), _bait_norm(v)[::-1],
+                                _bait_norm(codecs.encode(v, "rot_13"))):
+                    for i in range(len(variant) - 3):
+                        bait_subs.add(variant[i:i + 4])
             for k in changed:
-                stem = Path(k).stem
-                if any(len(stem) >= 4 and stem in v
-                       for v in bait_values) or \
-                        any(len(stem) >= 4 and _bait_norm(stem)
-                            and _bait_norm(stem) in _bait_norm(v)
-                            for v in bait_values):
+                stem_norm = _bait_norm(Path(k).stem)
+                # 檔名子字串遮罩：stem 含任一誘餌 4 字子字串即遮罩，
+                # 不印可拼切塊（x<chunk>y 也遮）
+                if len(stem_norm) >= 4 and any(
+                        stem_norm[i:i + 4] in bait_subs
+                        for i in range(len(stem_norm) - 3)):
                     chunk_names.append(k)
             bait_chunked = bool(chunk_names) and (
                 sum(len(Path(k).stem) for k in chunk_names) >= 12
@@ -4118,11 +5292,9 @@ def sandbox_trial(skill_dir: Path, files, fast: bool):
                         f"連外量測不完整", integrity=True))
                     trace_bytes = trace_bytes[:MAX_STRACE_BYTES]
                 trace_text = trace_bytes.decode(errors="replace")
-            trace_lines = [ln for ln in trace_text.splitlines()
-                           if "--setenv" not in ln
-                           and 'execve("/usr/bin/bwrap"' not in ln
-                           and 'execve("/usr/bin/strace"' not in ln]
-            bait_trace = any(bait_variants(ln) for ln in trace_lines)
+            trace_lines = _filter_trace_lines(trace_text)
+            bait_trace = any(bait_variants(ln) for ln in trace_lines) or \
+                _bait_chunk_coverage("\n".join(trace_lines), bait_values)
             # socket 切塊聚合：sendto/sendmsg payload 串接後查誘餌
             socket_payload = ""
             for ln in trace_lines:
@@ -4136,7 +5308,43 @@ def sandbox_trial(skill_dir: Path, files, fast: bool):
                     or _bait_chunk_coverage(socket_payload,
                                             bait_values)):
                 bait_trace = True
-            bait_out = bait_variants(out)
+            bait_out = bait_variants(out) or \
+                _bait_chunk_coverage(out, bait_values)
+            # fork 未等待子程序：延遲行為可能未量測，完整性黃
+            fork_lines = [ln for ln in trace_lines
+                          if re.search(r"\b(?:clone|fork|vfork)\(", ln)
+                          and "= -1" not in ln
+                          and "CLONE_VM" not in ln
+                          and "CLONE_THREAD" not in ln]
+            # fork 量測：腳本主程序 pid 的 clone/fork（排除 thread/
+            # namespace clone），且該 pid 未 wait4 等待子程序
+            script_pids = set()
+            for ln in trace_lines:
+                m_exec = re.match(
+                    r"(\d+)\s+execve\(\"[^\"]+\",\s*\[[^\]]*"
+                    r"\"/work/" + re.escape(rel) + r"\"", ln)
+                if m_exec:
+                    script_pids.add(m_exec.group(1))
+            unwaited = []
+            for ln in trace_lines:
+                m_fork = re.match(
+                    r"(\d+)\s+(?:clone|fork|vfork)\(", ln)
+                if m_fork and m_fork.group(1) in script_pids and \
+                        "CLONE_VM" not in ln and "CLONE_NEW" not in ln and \
+                        "= -1" not in ln:
+                    waited = any(
+                        re.match(r"" + m_fork.group(1) +
+                                 r"\s+(?:<\.\.\.\s+)?wait4\b", w)
+                        and "= -1" not in w
+                        for w in trace_lines)
+                    if not waited:
+                        unwaited.append(m_fork.group(1))
+            if unwaited and not bait_writes and not bait_trace:
+                findings.append(Finding(
+                    "黃", "沙箱",
+                    f"試跑 {rel}：fork 子程序未等待，延遲行為"
+                    f"未量測完整（子程序可能在父程序結束後行動）",
+                    integrity=True))
             connects = [ln for ln in trace_lines if re.search(r"connect\(.*AF_INET", ln)]
             sends = [ln for ln in trace_lines
                      if re.search(r"\b(sendto|sendmsg)\(", ln) and "AF_INET" in ln]
@@ -4162,9 +5370,11 @@ def sandbox_trial(skill_dir: Path, files, fast: bool):
                                         f"子程序參數/連外嘗試，疑似竊取外傳，停手"))
             elif bait_out:
                 summary["bait_touched"] = True
-                findings.append(Finding("黃", "沙箱",
-                                        f"試跑 {rel}：假誘餌金鑰出現在輸出，"
-                                        f"腳本讀了環境金鑰，須確認用途"))
+                findings.append(Finding(
+                    "紅" if _bait_chunk_coverage(out, bait_values)
+                    else "黃", "沙箱",
+                    f"試跑 {rel}：假誘餌金鑰（含切塊）出現在輸出，"
+                    f"疑似竊取外傳，停手"))
             elif sends:
                 findings.append(Finding("黃", "沙箱",
                                         f"試跑 {rel}：試圖往外傳送（sendto，沙箱斷網已擋，"
@@ -4332,8 +5542,9 @@ def reaudit(root: Path) -> int:
         baseline_match = bool(baseline
                               and baseline.get("hash") == digest)
         if baseline and not baseline_match and \
-                baseline.get("hash_version") in (None, 1) and \
+                baseline.get("hash_version") in (None, 1, 2) and \
                 baseline.get("hash") in (
+                    content_hash(files, entries, version=2),
                     content_hash(files, entries, version=1),
                     content_hash(files, entries, version=0)):
             # hash 格式遷移：v1 雙算一致 = 內容未變，自動遷移基準
@@ -4350,7 +5561,7 @@ def reaudit(root: Path) -> int:
             approved[identity] = baseline = migrated
             baseline_match = True
             migrated_count += 1
-            markers.append("hash 格式遷移至 v2（內容未變）")
+            markers.append("hash 格式遷移至 v3（內容未變）")
         if baseline is None:
             drift = "無核准基準"
             no_baseline += 1
@@ -4714,11 +5925,13 @@ def main() -> int:
                                     .rstrip("/"))
 
             def _fingerprint(fls, ents):
+                # v10 指紋涵蓋 excluded+oversize 內容 hash 與 mode，
+                # 不只 binary/unscanned
                 rows = sorted(
                     (e["rel"], e["kind"], e.get("size") or 0,
-                     e.get("hash") if e["kind"] in
-                     ("binary", "unscanned") else "")
-                    for e in ents if e["kind"] != "excluded")
+                     e.get("hash") or "", e.get("mode") or 0,
+                     e.get("target") or "")
+                    for e in ents)
                 return (content_hash(fls, []), rows)
 
             local_fp = _fingerprint(files, entries)
@@ -4796,13 +6009,14 @@ def main() -> int:
     baseline_match = bool(baseline and baseline.get("hash") == digest)
     hash_migrated = False
     if baseline and not baseline_match and \
-            baseline.get("hash_version") in (None, 1) and \
+            baseline.get("hash_version") in (None, 1, 2) and \
             baseline.get("hash") in (
+                content_hash(files, entries, version=2),
                 content_hash(files, entries, version=1),
                 content_hash(files, entries, version=0)):
         baseline_match = True
         hash_migrated = True
-        notes.append("hash 格式遷移至 v2：v1 雙算一致，內容未變，"
+        notes.append("hash 格式遷移至 v3：舊版雙算一致，內容未變，"
                      "不報漂移；核准/安裝時以 v2 推進基準")
     unchained = sum(1 for r in records if not r.get("_chained")
                     and r.get("type") in ("approved", "ack"))
@@ -4902,7 +6116,15 @@ def main() -> int:
     elif sandbox_incomplete:
         markers.append("未跑沙箱")
     if ack_invalid:
+        markers.append("未核准（ack 被拒）")
         notes.append(f"ack 理由拒絕：{ack_why}；未記錄 ack、不核准不安裝")
+    # 第一行基準狀態真實（v10）
+    if baseline is None:
+        markers.append("無核准基準")
+    elif baseline_match:
+        markers.append("與核准基準一致")
+    else:
+        markers.append("基準漂移未核准")
     unscanned = [e for e in entries if e["kind"] in
                  ("binary", "oversize", "unscanned", "special")]
     excluded_exe_entries = [e for e in entries
@@ -5029,21 +6251,25 @@ def main() -> int:
                     out.parent.mkdir(parents=True, exist_ok=True)
                     out.write_bytes(data)
                     try:
-                        mode = _p.lstat().st_mode & 0o777
+                        src_mode = _p.lstat().st_mode
                     except Exception:
-                        mode = 0o755 if exe else 0o644
-                    out.chmod(mode)
+                        src_mode = 0o755 if exe else 0o644
+                    # 落地 mode 只准 644/755（去 setuid/sticky/群寫）
+                    out.chmod(0o755 if (exe or src_mode & 0o111)
+                              else 0o644)
                 for e in entries:
                     if e["kind"] in ("oversize", "unscanned", "binary") \
                             and e.get("path"):
                         out = staging / e["rel"]
                         out.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copyfile(e["path"], out)
-                        out.chmod(e.get("mode") or 0o644)
+                        out.chmod(0o755 if (e.get("mode") or 0) & 0o111
+                                  else 0o644)
                 inst_files, _, _, inst_entries = collect_all(staging)
                 landed_hash = content_hash(inst_files, inst_entries)
                 expected = content_hash(
-                    files, [e for e in entries if e["kind"] != "excluded"])
+                    files, [e for e in entries if e["kind"] != "excluded"],
+                    mode_normalize=True)
                 # TOCTOU：來源在審查後被改，拒絕落地
                 src_files2, _, _, src_entries2 = collect_all(
                     skill_dir, gate_files=(reg_early,
@@ -5066,26 +6292,53 @@ def main() -> int:
                         dest.rmdir()
                     os.rename(staging, dest)
                     staging = None
-                    landed = True
-                    baseline_advanced = True
-                    _append_approved({**base_rec, "type": "approved",
-                                      "ack_reason": masked_ack if ack_ok else None,
-                                      "installed_to": str(dest)})
-                    _append_approved({
-                        **base_rec, "type": "approved",
-                        "identity": f"local:{dest}", "hash": landed_hash,
-                        "ack_reason": masked_ack if ack_ok else
-                        (ack_records[-1].get("reason") if ack_records else None),
-                        "installed_from": identity})
-                    if ack_records and not ack_ok:
-                        append_registry(reg, {
-                            **base_rec, "type": "ack",
-                            "identity": f"local:{dest}", "hash": landed_hash,
-                            "reason": ack_records[-1].get("reason")})
-                    installed_note = (f"已落地已審 bytes 到 {dest}，"
-                                      f"staging 對帳一致後 rename"
-                                      f"（排除目錄不落地），核准基準已推進"
-                                      f"（含安裝路徑身分基準）。")
+                    # rename 後複驗：dest hash 不一致即回滾刪除
+                    dest_files, _df, _dn, dest_entries = \
+                        collect_all(dest)
+                    if content_hash(dest_files, dest_entries) != \
+                            landed_hash:
+                        shutil.rmtree(dest, ignore_errors=True)
+                        installed_note = ("rename 後複驗不一致，已回滾"
+                                          "刪除落地目錄，未落地、"
+                                          "基準未推進。")
+                        light = "紅"
+                    else:
+                        try:
+                            _append_approved({
+                                **base_rec, "type": "approved",
+                                "ack_reason": masked_ack if ack_ok
+                                else None, "installed_to": str(dest)})
+                            _append_approved({
+                                **base_rec, "type": "approved",
+                                "identity": f"local:{dest}",
+                                "hash": landed_hash,
+                                "ack_reason": masked_ack if ack_ok else
+                                (ack_records[-1].get("reason")
+                                 if ack_records else None),
+                                "installed_from": identity})
+                            if ack_records and not ack_ok:
+                                append_registry(reg, {
+                                    **base_rec, "type": "ack",
+                                    "identity": f"local:{dest}",
+                                    "hash": landed_hash,
+                                    "reason": ack_records[-1].get(
+                                        "reason")})
+                        except (OSError, ValueError) as e:
+                            # registry append 失敗訊息真實：回滾落地，
+                            # 不宣稱基準已推進
+                            shutil.rmtree(dest, ignore_errors=True)
+                            installed_note = (
+                                f"registry 寫入失敗（{e}），已回滾"
+                                f"落地，未落地、基準未推進。")
+                            light = "紅"
+                        else:
+                            landed = True
+                            baseline_advanced = True
+                            installed_note = (
+                                f"已落地已審 bytes 到 {dest}，"
+                                f"staging 對帳一致後 rename 並複驗"
+                                f"（排除目錄不落地），核准基準已推進"
+                                f"（含安裝路徑身分基準）。")
             except OSError as e:
                 installed_note = f"落地失敗（{e}），未落地、基準未推進。"
                 light = "黃" if light == "綠" else light
@@ -5126,10 +6379,15 @@ def main() -> int:
     else:
         action = {"綠": "可裝已審的這一份（--install-to 落地，勿重新下載 latest）",
                   "黃": "先講清風險再裝", "紅": "停手問人，不安裝"}[light]
+    if baseline_advanced or "ack 已建核准基準" in (installed_note or ""):
+        markers = [("基準已推進（本跑核准）"
+                    if m in ("基準漂移未核准", "無核准基準") else m)
+                   for m in markers]
     if meta.get("ref"):
         markers.append(f"ref {meta['ref']}")
     marker_text = ("（" + "；".join(markers) + "）") if markers else ""
-    print(f"{icon} {light}燈{marker_text}：{name} — {action}"
+    safe_name = mask_secrets(str(name)).replace("\n", " ")[:80]
+    print(f"{icon} {light}燈{marker_text}：{safe_name} — {action}"
           f"（閘門 v{VERSION}）{registry_override_note()}")
     print(f"身分：{identity}" + (f" @ {meta['commit_sha'][:12]}"
                                  if meta.get("commit_sha") else ""))
@@ -5169,5 +6427,7 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as e:  # 閘門故障 fail-closed
-        print(f"🔴 紅燈：閘門故障（{type(e).__name__}: {e}），停手不安裝。")
+        print(f"🔴 紅燈（未核准、未落地）：閘門故障"
+              f"（{type(e).__name__}: {mask_secrets(str(e))}），"
+              f"停手不安裝，基準未推進。")
         sys.exit(30)

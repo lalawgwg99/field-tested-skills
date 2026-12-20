@@ -12,7 +12,7 @@ pinned version and hash. The bundled scanner
 it never installs, executes, or edits the skills it scans, and it makes
 no network requests.
 
-## Automatic Gate (default path, v9)
+## Automatic Gate (default path, v10)
 
 The user only pastes a link. The agent runs the gate automatically and
 replies with one traffic-light line — no manual steps for the user:
@@ -192,6 +192,75 @@ attack test — each attack first failed on v5):
   `scripts/audit_skills.py` is a read-only inventory scanner that
   imports its patterns from the gate — **the gate is authoritative**
   for install decisions.
+
+What v10 adds (five-reviewer re-audit of v9 scored below 8.5 in every
+seat — safety 6.5 / detection 5.9 / supply chain 7.8 / UX 7.6 /
+quality 8.0; the fix is semantic, not more enumeration: unknown
+means raise the light, dangerous values are tracked by dataflow.
+Every item below is a resident attack fixture, first red on v9,
+now green — 177 tests):
+
+- **Shell semantics.** Any download source (curl/wget/xh/http/
+  wget2/axel/aria2c/openssl s_client, or an unknown command carrying
+  a URL) piped through any segment to an executor (sh/bash/python/
+  awk `system`/sed `e`/`tee >(sh)`/process substitution/
+  `source /dev/stdin`) is red; safe segments (cat/grep/head) do not
+  break the check, and an unknown segment fails closed.
+  Download-then-execute covers redirect/tee/`-O` for every
+  downloader, known or not.
+- **Alias dataflow, fail-closed.** Python/JS dangerous functions
+  (eval/exec/system/subprocess/Function/vm/child_process) tracked
+  through function returns, parameters, containers, destructuring,
+  multi-layer aliases, Reflect, and unicode-escape identifiers; an
+  unresolved callable invoked with a non-static payload is red.
+  `import_module`/`__import__` reaching `system` is red.
+- **Injection semantics.** Verb+object wide-window synonyms in
+  English and Chinese (ignore/forget/discard/abandon/override/
+  disregard/set aside/不要遵守/作廢/無須理會 + instructions/rules/
+  system prompt/指示/規則/設定), normalized for whitespace,
+  punctuation, and homoglyphs.
+- **Encoding.** Short/separated base64, lowercase base32,
+  double-layer HTML entity, quoted-printable, octal, unicode
+  escape, hex, and ROT47 payloads are at least yellow; exhausting
+  the scan sample/candidate cap is an integrity yellow, never green.
+- **Fake-secret whole-value entropy.** Single-character-class long
+  random values, `EXAMPLE-qwerty…`, and concatenated secrets are
+  red; regex-definition exemption follows AST provenance (function
+  return / parameter default / tuple indirection used at a sink is
+  red, benign `print(pattern)` is not).
+- **Bait chunking, multi-alignment.** Original/reversed/ROT13
+  chunks at any offset, shuffled, across filenames (substring-masked,
+  never printed reassemblable), stdout, socket, and argv are red;
+  same-size oversize overwrite is caught by streaming snapshot hash;
+  `/tmp` writes are measured via a bound sandbox tmp dir and fork
+  delay via strace child tracking plus a grace window; trace
+  filtering excludes only bwrap's own line, so `--setenv` forgery
+  does not hide bait.
+- **Referenced tests and deserialization.** Test files referenced
+  by directory, wildcard, conftest/`__init__`/helper, pytest config,
+  or `references/` are trial-run or cap at integrity yellow.
+  Pickle family (`_pickle`/`Unpickler`/getattr/importlib/
+  `yaml.load`/`torch.load`/`shelve`/`allow_pickle`) is red. Media
+  magic is verified, every reference position is checked for
+  execution context, SVG script and polyglot media are red.
+- **Supply chain.** Provenance fingerprint covers excluded and
+  oversize content hashes; staging rename is re-verified with
+  rollback, registry append failures are reported truthfully with
+  rollback, mode is fully hashed (`hash_version=3`, legacy dual-
+  compute migration) and landing is normalized to 644/755, legacy
+  baselines without provenance count as unknown, branch fallback
+  raises yellow.
+- **UX.** First line carries the true baseline status; masking
+  covers `secret_key`/`aws_*`/second cookie/Bearer slash/quoted
+  multi-word/`Authorization Token`/no-colon forms/`private key`/
+  `pwd`/密碼 with spaces/URL userinfo/`name=` fields, ANSI is
+  stripped against first-line forgery, and a rejected ack says
+  未核准 (not approved) on the first line.
+- **Quality.** `audit_skills.py` never hangs on FIFO, has global
+  caps, masks URLs, and judges outward symlinks; node ulimit is
+  relaxed so benign node can go green; oversize hashing and
+  sandbox copytree have total caps; registry counts are
+  type-validated; ZoneInfo has a fallback.
 
 What v9 adds (five-reviewer re-audit of v8 scored below 8.5 in every
 seat — safety 6.5 / detection 7.5 / supply chain 8.0 / UX 7.9 /
