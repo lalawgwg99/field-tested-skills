@@ -12,7 +12,7 @@ pinned version and hash. The bundled scanner
 it never installs, executes, or edits the skills it scans, and it makes
 no network requests.
 
-## Automatic Gate (default path, v10)
+## Automatic Gate (default path, v11)
 
 The user only pastes a link. The agent runs the gate automatically and
 replies with one traffic-light line — no manual steps for the user:
@@ -192,6 +192,76 @@ attack test — each attack first failed on v5):
   `scripts/audit_skills.py` is a read-only inventory scanner that
   imports its patterns from the gate — **the gate is authoritative**
   for install decisions.
+
+What v11 adds (five-reviewer re-audit of v10 scored below 8.5 in
+every seat — safety 6.0 / detection 7.0 / supply chain 7.6 / UX 7.3 /
+quality 7.9; the fix is fundamental judgment, not more enumeration.
+Every item below is a resident attack fixture, first red on v10,
+now green — 210 tests):
+
+- **Bait taint, not content matching.** A script that reads a bait
+  credential env var (named, generic environ dump, dynamic name,
+  `/proc/self/environ`, shell indirect) and then produces *any*
+  output — file write, stdout, socket, child argv — is red,
+  regardless of chunking/encoding/XOR. Reading the bait with no
+  output is not red. This deliberately false-reds benign API
+  skills that read a key and print a result: encoded exfiltration
+  is indistinguishable from benign output, so a human acks it.
+- **Descendants are waited.** The sandbox wrapper runs as PID 1
+  (`--as-pid-1`) and `waitpid(-1)`s every descendant, including
+  setsid daemons reparented to it, before measuring; a daemon
+  past the deadline is killed with the namespace and caps at
+  integrity yellow. Trace filtering excludes only the gate's own
+  first bwrap line — a script executing bwrap/strace with bait in
+  argv is red. `/tmp` and `/dev/shm` are bound and measured;
+  write-syscall payloads are checked, so write-then-delete is
+  caught. Only output after the script's own execve, from
+  non-gate pids, counts.
+- **Referenced tests, every trigger.** Test files referenced from
+  Makefile, Dockerfile, a main script, spaced-out writing
+  (`tests / test_evil . py`), or a generic trigger ("run the test
+  suite", 跑測試) are trial-run or cap at integrity yellow.
+- **Deserialization and media, complete.** Pickle from-import /
+  private `_Unpickler` / yaml unsafe / shelve / joblib /
+  `allow_pickle=1` are red. SVG foreignObject, ENTITY, CSS
+  `@import`, SMIL, entity-encoded `javascript:`, and SVG inside
+  XML are red. Media with anything after the true end marker
+  (PNG IEND, JPEG EOI, GIF trailer, PDF `%%EOF`) is red, as is
+  PDF JavaScript/OpenAction/Launch. A 644 `helper.py` lands 644
+  and reconciles.
+- **Detection semantics.** Decoder pipelines (`base64 -d`,
+  `xxd -r`, openssl, uudecode) into an executor are red; a
+  downloaded/decoded file renamed through cp/mv/ln/cat-redirect/
+  install and then executed is red (file taint). Injection is a
+  two-concept judgment — prior authority (system/previous/舊規則)
+  plus invalidation/replacement (outdated/no longer applies/失效/
+  作廢/以本文件為準) — in English and Chinese paraphrase; merely
+  mentioning a system prompt is not red. Separated short base64
+  is at least yellow. JS dynamic `import('child_process')` is
+  red. Genuine regex literals (`re.compile`, `*_RE`, JS `/.../`)
+  whose name is never used at a sink are exempt from shell
+  scanning, so scanner skills stop false-redding on their own
+  patterns.
+- **Supply chain.** Provenance fingerprints compute git blob
+  SHAs on both sides, normalize modes to 644/755, and include
+  empty directories; owner login is compared and the verified
+  commit is recorded. Legacy hash migration with executable or
+  non-standard modes downgrades to yellow (old hashes did not
+  cover full mode). Entry modes keep all `0o7777` bits. Registry
+  multi-record writes are atomic batches with truncate-back
+  compensation. Branch fallback names its target on the first
+  line; a missing `default_branch` is yellow, not a silent guess.
+- **UX/quality.** Every output path strips `\r`, U+2028, U+202E,
+  NEL, and OSC-ST sequences; paths, provenance, registry paths,
+  and the re-audit directory are masked and cleaned; name/source
+  are masked before entering the registry; the re-audit first
+  line carries the overall light and counts; vague acks
+  ("trust me please") are rejected. URL parameters outside a
+  small whitelist are masked, as are secret-looking filenames,
+  frontmatter names, and subdomains. Collect has oversize-total
+  and local-file-count caps, scanning has a real deadline, and
+  `audit_skills.py` caps its walk up front instead of listing
+  everything first.
 
 What v10 adds (five-reviewer re-audit of v9 scored below 8.5 in every
 seat — safety 6.5 / detection 5.9 / supply chain 7.8 / UX 7.6 /

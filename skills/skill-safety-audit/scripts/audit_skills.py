@@ -79,6 +79,7 @@ def parse_frontmatter(text: str) -> dict:
 
 
 MAX_READ = 2 * 1024 * 1024
+MAX_SKILLS = int(os.environ.get("SKILL_AUDIT_MAX_SKILLS", "2000"))
 MAX_TOTAL_FILES = 2000
 MAX_TOTAL_BYTES = 50 * 1024 * 1024
 MAX_SECONDS = 120
@@ -150,7 +151,7 @@ def audit_skill(skill_md: Path, root: Path) -> dict:
             findings.append(("低", "frontmatter", "frontmatter 缺 name"))
         elif fm["name"] != skill_dir.name:
             findings.append(("低", "frontmatter",
-                             f"name（{fm['name']}）與資料夾名（{skill_dir.name}）不一致"))
+                             f"name（{_gate.safe_display(fm['name'])}）與資料夾名（{_gate.safe_display(skill_dir.name)}）不一致"))
         if not fm.get("description"):
             findings.append(("低", "frontmatter", "frontmatter 缺 description"))
 
@@ -179,6 +180,10 @@ def audit_skill(skill_md: Path, root: Path) -> dict:
                                  + "（symlink 未跟隨）")
                 dirnames.remove(d)
         for name in sorted(filenames):
+            if len(all_paths) >= MAX_TOTAL_FILES:
+                unscanned.append("（檔案清單超過上限，後續未列未掃）")
+                dirnames[:] = []
+                break
             all_paths.append(Path(dirpath) / name)
     for fp in all_paths:
         if fp == skill_md:
@@ -231,7 +236,7 @@ def audit_skill(skill_md: Path, root: Path) -> dict:
         findings.append(
             ("中", "未掃內容",
              f"{len(unscanned)} 個項目未掃（不假乾淨）："
-             + "、".join(unscanned[:10])
+             + "、".join(_gate.safe_display(x) for x in unscanned[:10])
              + ("…" if len(unscanned) > 10 else "")))
     for rel_name, ftext in scan_targets:
       for i, line in enumerate(ftext.splitlines(), 1):
@@ -289,7 +294,7 @@ def audit_skill(skill_md: Path, root: Path) -> dict:
     if scripts:
         findings.append(("低", "附帶腳本",
                          f"附 {len(scripts)} 支可執行腳本，安裝前逐支讀過："
-                         + "、".join(scripts[:10])
+                         + "、".join(_gate.safe_display(x) for x in scripts[:10])
                          + ("…" if len(scripts) > 10 else "")))
 
     level_rank = {"高": 3, "中": 2, "低": 1}
@@ -315,7 +320,7 @@ def render(results: list, root: Path, max_links: int) -> str:
     from datetime import timezone as _tz
     today = datetime.now(tz or _tz.utc).date().isoformat()
     out.append(f"- 掃描日期：{today}（Asia/Taipei）")
-    out.append(f"- 掃描範圍：`{root}` 下 {total} 支 SKILL.md（唯讀、未連外網、未執行任何被掃程式）")
+    out.append(f"- 掃描範圍：`{_gate.safe_display(root)}` 下 {total} 支 SKILL.md（唯讀、未連外網、未執行任何被掃程式）")
     out.append(f"- 風險分佈：高 {by_level.get(3, 0)} 支／中 {by_level.get(2, 0)} 支／"
                f"低 {by_level.get(1, 0)} 支／無命中 {by_level.get(0, 0)} 支")
     out.append("- 命中類別統計：" + "、".join(f"{k} {v}" for k, v in cat_count.most_common()))
@@ -326,11 +331,12 @@ def render(results: list, root: Path, max_links: int) -> str:
     out.append("")
     for r in sorted(results, key=lambda x: (-x["worst"], x["rel"])):
         tag = {3: "高", 2: "中", 1: "低", 0: "無命中"}[r["worst"]]
-        out.append(f"## {r['name']}（{tag}）")
+        out.append(f"## {_gate.safe_display(r['name'])}（{tag}）")
         out.append("")
-        out.append(f"- 路徑：`{r['rel']}`，{r['lines']} 行")
+        out.append(f"- 路徑：`{_gate.safe_display(r['rel'])}`，{r['lines']} 行")
         if r["domains"]:
-            dom = "、".join(f"{d}×{c}" for d, c in r["domains"].most_common())
+            dom = "、".join(f"{_gate.safe_display(d)}×{c}"
+                            for d, c in r["domains"].most_common())
             out.append(f"- 外部連結：{len(r['urls'])} 條，網域 {len(r['domains'])} 個（{dom}）")
             for u in r["urls"][:max_links]:
                 out.append(f"  - {_gate.mask_secrets(u)}")
@@ -340,7 +346,7 @@ def render(results: list, root: Path, max_links: int) -> str:
             out.append("- 外部連結：無")
         if r["findings"]:
             for level, cat, desc in r["findings"]:
-                out.append(f"- [{level}] {cat}：{desc}")
+                out.append(f"- [{level}] {cat}：{_gate.safe_display(desc)}")
         else:
             out.append("- 無命中")
         out.append("")
@@ -360,18 +366,30 @@ def main() -> int:
     if not root.is_dir():
         print(f"錯誤：{root} 不是目錄", file=sys.stderr)
         return 2
-    skill_files = sorted(root.rglob("SKILL.md"))
+    # v11：rglob 上限前置——走訪時計數封頂，不先全量列舉再截斷
+    skill_files = []
+    capped = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        if "SKILL.md" in filenames:
+            if len(skill_files) >= MAX_SKILLS:
+                capped += 1
+            else:
+                skill_files.append(Path(dirpath) / "SKILL.md")
+        if capped and len(skill_files) >= MAX_SKILLS:
+            # 已確認超上限：停止走訪，超出數以「至少」計
+            dirnames[:] = []
+            break
+    skill_files.sort()
     if not skill_files:
-        print(f"錯誤：{root} 下找不到 SKILL.md", file=sys.stderr)
+        print(f"錯誤：{_gate.safe_display(root)} 下找不到 SKILL.md",
+              file=sys.stderr)
         return 2
 
-    # 全域上限（v10）：技能數/總時間封頂，超出明示未掃不假乾淨
     started = time.monotonic()
     results = []
-    capped = 0
     for p in skill_files:
-        if len(results) >= 2000 or \
-                time.monotonic() - started > MAX_SECONDS:
+        if time.monotonic() - started > MAX_SECONDS:
             capped += 1
             continue
         results.append(audit_skill(p, root))
@@ -380,13 +398,14 @@ def main() -> int:
             "rel": "(全域上限)", "name": "(全域上限)", "lines": 0,
             "urls": [], "domains": Counter(), "scripts": [],
             "findings": [("中", "未掃內容",
-                          f"{capped} 支技能超過全域掃描上限未掃，"
+                          f"至少 {capped} 支技能超過全域掃描上限未掃，"
                           f"審查不完整不假乾淨")],
             "worst": 2})
     report = render(results, root, args.max_links)
     if args.output:
         Path(args.output).expanduser().write_text(report, encoding="utf-8")
-        print(f"已掃 {len(results)} 支，報告寫入 {args.output}")
+        print(f"已掃 {len(results)} 支，報告寫入 "
+              f"{_gate.safe_display(args.output)}")
     else:
         print(report)
     worst = max((r["worst"] for r in results), default=0)
